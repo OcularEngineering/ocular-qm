@@ -10,30 +10,36 @@ import {
   slackManifestBotScopes,
 } from "../src/backends/doctor.ts";
 import { flyDoctor, verifyLocalFlyTokens } from "../src/backends/fly.ts";
+import { dockerDoctor } from "../src/backends/docker.ts";
 import { validatePortalTrust, type QmConfig } from "../src/config.ts";
 
 const config: QmConfig = {
   contract: 1,
   orgId: "acme",
-  publicUrl: "http://localhost:8080",
+  publicUrl: "http://localhost:8082",
   target: "docker",
   services: ["core"],
   plugins: [],
   skills: [],
-  env: { core: { HARNESS: "pi" } },
+  env: {},
   imageOverrides: {},
   sandbox: { app: "acme-sandboxes" },
 };
 
+const SIGN_IN = { OIDC_CLIENT_ID: "real-client-id", OIDC_ALLOWED_EMAIL_DOMAIN: "example.com" };
+
 test("Docker doctor rejects missing and placeholder required secrets before external probes", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-doctor-required-"));
+  writeFileSync(join(dir, ".env"), "CORE_SIGNING_SECRET=replace-me\n");
   const prior = process.env.ANTHROPIC_API_KEY;
   process.env.ANTHROPIC_API_KEY = "";
   try {
     await assert.rejects(
-      doctorCommon(config, new Map([["CORE_SIGNING_SECRET", "replace-me"]]), { requiredSecretValues: true }),
-      /CAPABILITY_SECRET, CONNECTOR_SECRET_KEY, CORE_SIGNING_SECRET, PORTAL_IDENTITY_SECRET, PUBLIC_API_URL, SKILL_SIGNING_SECRET/,
+      dockerDoctor(config, dir),
+      /CAPABILITY_SECRET, CONNECTOR_SECRET_KEY, CORE_SIGNING_SECRET, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, PORTAL_EXPECTED_TEAM_ID, PORTAL_IDENTITY_SECRET, PORTAL_SESSION_SECRET, PUBLIC_API_URL, SKILL_SIGNING_SECRET/,
     );
   } finally {
+    rmSync(dir, { recursive: true, force: true });
     if (prior === undefined) delete process.env.ANTHROPIC_API_KEY;
     else process.env.ANTHROPIC_API_KEY = prior;
   }
@@ -45,35 +51,34 @@ test("doctor allows deferred Slack setup but rejects a partial token pair", asyn
   const deferredConfig: QmConfig = {
     ...withoutSandbox,
     services: ["core", "slack"],
-    env: { core: { HARNESS: "mock" } },
+    env: { core: SIGN_IN },
   };
   const required = new Map([
+    ["PUBLIC_API_URL", "https://acme.example.com"],
     ["CAPABILITY_SECRET", "a".repeat(64)],
     ["CONNECTOR_SECRET_KEY", "b".repeat(64)],
     ["CORE_SIGNING_SECRET", "c".repeat(64)],
     ["PORTAL_IDENTITY_SECRET", "d".repeat(64)],
     ["SKILL_SIGNING_SECRET", "e".repeat(64)],
   ]);
-  await assert.doesNotReject(doctorCommon(deferredConfig, required, { requiredSecretValues: true }));
+  await assert.doesNotReject(doctorCommon(deferredConfig, required));
   await assert.rejects(
-    doctorCommon(deferredConfig, new Map([...required, ["SLACK_BOT_TOKEN", "xoxb-only"]]), {
-      requiredSecretValues: true,
-    }),
+    doctorCommon(deferredConfig, new Map([...required, ["SLACK_BOT_TOKEN", "xoxb-only"]])),
     /both SLACK_BOT_TOKEN and SLACK_APP_TOKEN/,
   );
 });
 
-test("doctor rejects missing and placeholder portal OIDC client ids and tenant gates", async () => {
+test("doctor rejects missing and placeholder sign-in OIDC client ids and tenant gates", async () => {
   const { sandbox: _sandbox, ...withoutSandbox } = config;
   void _sandbox;
-  const portalConfig: QmConfig = {
+  const signInConfig: QmConfig = {
     ...withoutSandbox,
-    services: ["core", "portal"],
-    env: { portal: { OIDC_CLIENT_ID: "replace-me" } },
+    services: ["core"],
+    env: { core: { OIDC_CLIENT_ID: "replace-me" } },
   };
   for (const oidcClientId of ["", "   ", "replace-me", " replace-me "]) {
     await assert.rejects(
-      doctorCommon({ ...portalConfig, env: { portal: { OIDC_CLIENT_ID: oidcClientId } } }, new Map()),
+      doctorCommon({ ...signInConfig, env: { core: { OIDC_CLIENT_ID: oidcClientId } } }, new Map()),
       /OIDC_CLIENT_ID may not be a placeholder/,
     );
   }
@@ -83,7 +88,7 @@ test("doctor rejects missing and placeholder portal OIDC client ids and tenant g
   ];
   for (const gate of rejectedGates) {
     await assert.rejects(
-      doctorCommon({ ...portalConfig, env: { portal: { OIDC_CLIENT_ID: "real-client-id", ...gate } } }, new Map()),
+      doctorCommon({ ...signInConfig, env: { core: { OIDC_CLIENT_ID: "real-client-id", ...gate } } }, new Map()),
       /must be a valid, non-placeholder email domain|may not be a placeholder/,
     );
   }
@@ -94,12 +99,12 @@ test("doctor rejects missing and placeholder portal OIDC client ids and tenant g
   ];
   for (const gate of acceptedGates) {
     await assert.doesNotReject(
-      doctorCommon({ ...portalConfig, env: { portal: { OIDC_CLIENT_ID: "real-client-id", ...gate } } }, new Map()),
+      doctorCommon({ ...signInConfig, env: { core: { OIDC_CLIENT_ID: "real-client-id", ...gate } } }, new Map()),
     );
   }
   assert.doesNotThrow(() =>
     validatePortalTrust(
-      { ...portalConfig, env: { portal: {} } },
+      { ...signInConfig, env: { core: {} } },
       "config",
       new Map([
         ["OIDC_CLIENT_ID", "secret-client"],
@@ -108,8 +113,77 @@ test("doctor rejects missing and placeholder portal OIDC client ids and tenant g
     ),
   );
   assert.throws(
-    () => validatePortalTrust({ ...portalConfig, env: { portal: {} } }, "config", new Map()),
-    /OIDC_CLIENT_ID in env\.portal or the target secret store/,
+    () => validatePortalTrust({ ...signInConfig, env: { core: {} } }, "config", new Map()),
+    /OIDC_CLIENT_ID in env\.core or the target secret store/,
+  );
+});
+
+test("remote doctor keeps missing local email values distinct from disabled email", async () => {
+  const brokerConfig: QmConfig = {
+    ...config,
+    sandbox: undefined,
+    services: ["core", "auth"],
+    env: {
+      core: {},
+      auth: { AUTH_EMAIL_TRANSPORT: "resend", AUTH_ALLOWED_EMAIL_DOMAIN: "example.com" },
+    },
+  };
+  const priorKey = process.env.RESEND_API_KEY;
+  const priorSender = process.env.AUTH_EMAIL_FROM;
+  const log = console.log;
+  const warn = console.warn;
+  process.env.RESEND_API_KEY = "";
+  process.env.AUTH_EMAIL_FROM = "";
+  try {
+    for (const secrets of [new Map<string, string>(), new Map([["AUTH_EMAIL_FROM", "noreply@example.com"]])]) {
+      const output: string[] = [];
+      console.log = (...values: unknown[]): void => void output.push(values.join(" "));
+      console.warn = (...values: unknown[]): void => void output.push(values.join(" "));
+      await assert.doesNotReject(doctorCommon(brokerConfig, secrets, { allowMissingValues: true }));
+      assert.match(output.join("\n"), /RESEND_API_KEY is not available locally/);
+      assert.doesNotMatch(output.join("\n"), /sign-in email: disabled/);
+    }
+  } finally {
+    console.log = log;
+    console.warn = warn;
+    if (priorKey === undefined) delete process.env.RESEND_API_KEY;
+    else process.env.RESEND_API_KEY = priorKey;
+    if (priorSender === undefined) delete process.env.AUTH_EMAIL_FROM;
+    else process.env.AUTH_EMAIL_FROM = priorSender;
+  }
+});
+
+test("doctor requires sign-in identity and email sender values by default", async () => {
+  await assert.rejects(
+    doctorCommon(
+      {
+        ...config,
+        services: ["core"],
+        env: { core: { OIDC_ALLOWED_EMAIL_DOMAIN: "example.com" } },
+      },
+      new Map(),
+    ),
+    /requires a non-placeholder OIDC_CLIENT_ID/,
+  );
+  await assert.rejects(
+    doctorCommon(
+      {
+        ...config,
+        services: ["core", "auth"],
+        env: {
+          auth: {
+            AUTH_EMAIL_TRANSPORT: "resend",
+            AUTH_EMAIL_FROM: "invalid",
+            AUTH_ALLOWED_EMAIL_DOMAIN: "example.com",
+          },
+        },
+      },
+      new Map([
+        ["RESEND_API_KEY", "re_test"],
+        ["AUTH_EMAIL_FROM", "invalid"],
+      ]),
+    ),
+    /AUTH_EMAIL_FROM must be a verified sender address/,
   );
 });
 
@@ -124,7 +198,7 @@ test("Fly doctor requires the signing secret for source plugins absent from conf
     `#!/usr/bin/env node
 const args = process.argv.slice(2);
 const app = args[args.indexOf("-a") + 1];
-if (app === "acme-core") process.stdout.write("CAPABILITY_SECRET\\nCONNECTOR_SECRET_KEY\\nCORE_SIGNING_SECRET\\nPORTAL_IDENTITY_SECRET\\nSKILL_SIGNING_SECRET\\nFLY_API_TOKEN\\n");
+if (app === "acme-core") process.stdout.write("CAPABILITY_SECRET\\nCONNECTOR_SECRET_KEY\\nCORE_SIGNING_SECRET\\nPORTAL_IDENTITY_SECRET\\nSKILL_SIGNING_SECRET\\nFLY_API_TOKEN\\nFLY_DEPLOY_API_TOKEN\\n");
 `,
   );
   chmodSync(bin, 0o755);
@@ -133,6 +207,43 @@ if (app === "acme-core") process.stdout.write("CAPABILITY_SECRET\\nCONNECTOR_SEC
     await assert.rejects(
       flyDoctor({ ...config, target: "fly", appPrefix: "acme", region: "sjc", flyOrg: "personal" }, dir),
       /acme-linear: missing CORE_SIGNING_SECRET/,
+    );
+  } finally {
+    if (prior === undefined) delete process.env.FLY_BIN;
+    else process.env.FLY_BIN = prior;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Fly doctor rejects persisted core access on coreless plugins", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-fly-doctor-coreless-"));
+  const bin = join(dir, "fake-fly.cjs");
+  const prior = process.env.FLY_BIN;
+  writeFileSync(
+    bin,
+    `#!/usr/bin/env node
+const args = process.argv.slice(2);
+const app = args[args.indexOf("-a") + 1];
+if (app === "acme-core") process.stdout.write("CAPABILITY_SECRET\\nCONNECTOR_SECRET_KEY\\nCORE_SIGNING_SECRET\\nPORTAL_IDENTITY_SECRET\\nSKILL_SIGNING_SECRET\\nFLY_API_TOKEN\\n");
+if (app === "acme-signer") process.stdout.write("CORE_API_URL\\nCORE_SIGNING_SECRET\\n");
+`,
+  );
+  chmodSync(bin, 0o755);
+  process.env.FLY_BIN = bin;
+  try {
+    await assert.rejects(
+      flyDoctor(
+        {
+          ...config,
+          target: "fly",
+          appPrefix: "acme",
+          region: "sjc",
+          flyOrg: "personal",
+          plugins: [{ name: "signer", image: "ghcr.io/acme/signer:1", coreAccess: false }],
+        },
+        dir,
+      ),
+      /unexpected CORE_API_URL[\s\S]*unexpected CORE_SIGNING_SECRET/,
     );
   } finally {
     if (prior === undefined) delete process.env.FLY_BIN;
@@ -150,7 +261,7 @@ test("Fly doctor demands the plain name too for a dual-role (core + sandbox) sec
     `#!/usr/bin/env node
 const args = process.argv.slice(2);
 const app = args[args.indexOf("-a") + 1];
-if (app === "acme-core") process.stdout.write("CAPABILITY_SECRET\\nCONNECTOR_SECRET_KEY\\nCORE_SIGNING_SECRET\\nPORTAL_IDENTITY_SECRET\\nSKILL_SIGNING_SECRET\\nFLY_API_TOKEN\\nFLY_RESIDENT_ENV_ANTHROPIC_API_KEY\\n");
+if (app === "acme-core") process.stdout.write("CAPABILITY_SECRET\\nCONNECTOR_SECRET_KEY\\nCORE_SIGNING_SECRET\\nPORTAL_IDENTITY_SECRET\\nSKILL_SIGNING_SECRET\\nFLY_API_TOKEN\\nFLY_DEPLOY_API_TOKEN\\nFLY_RESIDENT_ENV_ANTHROPIC_API_KEY\\n");
 `,
   );
   chmodSync(bin, 0o755);
@@ -318,7 +429,7 @@ const SLACK_TOKENS = new Map([
 function slackConfig(): QmConfig {
   const { sandbox: _sandbox, ...rest } = config;
   void _sandbox;
-  return { ...rest, services: ["core", "slack"], env: {} };
+  return { ...rest, services: ["core", "slack"], env: { core: SIGN_IN } };
 }
 
 function manifestDir(): string {
@@ -398,6 +509,42 @@ test("Slack doctor validates deployment-file tokens before conflicting ambient t
   }
 });
 
+test("Slack doctor validates the bot through its configured API while Socket Mode stays on Slack", async () => {
+  const dir = manifestDir();
+  const priorFetch = globalThis.fetch;
+  const seen: string[] = [];
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    seen.push(url);
+    return url.endsWith("/auth.test")
+      ? authOk("chat:write, users:read")
+      : new Response(JSON.stringify({ ok: true }), { status: 200 });
+  }) as typeof fetch;
+  try {
+    await doctorCommon(
+      slackConfig(),
+      new Map([...SLACK_TOKENS, ["SLACK_API_URL", "https://slack-twin.example/api/"]]),
+      { configDir: dir },
+    );
+    assert.deepEqual(seen, ["https://slack-twin.example/api/auth.test", "https://slack.com/api/apps.connections.open"]);
+  } finally {
+    globalThis.fetch = priorFetch;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Slack doctor does not require a Socket Mode token for HTTP events", async () => {
+  const dir = manifestDir();
+  const httpConfig = { ...slackConfig(), env: { core: SIGN_IN, slack: { SLACK_EVENTS_MODE: "http" } } };
+  try {
+    await withStubbedSlack({ auth: authOk("chat:write, users:read") }, () =>
+      doctorCommon(httpConfig, new Map([["SLACK_BOT_TOKEN", "xoxb-test"]]), { configDir: dir }),
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("slackCheck fails naming each manifest scope the token lacks", async () => {
   const dir = manifestDir();
   try {
@@ -461,7 +608,7 @@ test("slackCheck rejects a bad Socket Mode app token even when the bot token pas
 test("doctor treats a missing sandbox block as info (no Fly checks), not a failure", async () => {
   const { sandbox: _sandbox, ...rest } = config;
   void _sandbox;
-  const noSandbox: QmConfig = { ...rest, env: {} };
+  const noSandbox: QmConfig = { ...rest, env: { core: SIGN_IN } };
   const priorFly = process.env.FLY_BIN;
   process.env.FLY_BIN = "/nonexistent/fly-should-never-run";
   const log = console.log;
@@ -471,13 +618,13 @@ test("doctor treats a missing sandbox block as info (no Fly checks), not a failu
     await doctorCommon(
       noSandbox,
       new Map([
+        ["PUBLIC_API_URL", "https://acme.example.com"],
         ["CAPABILITY_SECRET", "capability-value"],
         ["CONNECTOR_SECRET_KEY", "connector-value".repeat(3)],
         ["CORE_SIGNING_SECRET", "source-value".repeat(4)],
         ["PORTAL_IDENTITY_SECRET", "identity-value"],
         ["SKILL_SIGNING_SECRET", "skill-value".repeat(4)],
       ]),
-      { requiredSecretValues: true },
     );
     assert.ok(
       lines.some((line) => line.includes("sandbox: not configured")),
@@ -529,9 +676,7 @@ process.exit(1);
   );
   chmodSync(bin, 0o755);
   const prior = process.env.FLY_BIN;
-  const priorSandboxToken = process.env.FLY_SANDBOX_API_TOKEN;
   process.env.FLY_BIN = bin;
-  process.env.FLY_SANDBOX_API_TOKEN = "FlyV1-good";
   const flyConfig: QmConfig = {
     ...config,
     target: "fly",
@@ -540,23 +685,7 @@ process.exit(1);
     flyOrg: "personal",
   };
   try {
-    assert.throws(
-      () => verifyLocalFlyTokens(flyConfig, new Map([["FLY_SANDBOX_API_TOKEN", "FlyV1-expired"]])),
-      (error: unknown) => {
-        assert.match((error as Error).message, /FLY_SANDBOX_API_TOKEN was rejected/);
-        assert.doesNotMatch((error as Error).message, /FlyV1-expired/);
-        return true;
-      },
-    );
-    assert.doesNotThrow(() =>
-      verifyLocalFlyTokens(
-        flyConfig,
-        new Map([
-          ["FLY_SANDBOX_API_TOKEN", "FlyV1-good"],
-          ["FLY_DEPLOY_API_TOKEN", "FlyV1-expired"],
-        ]),
-      ),
-    );
+    assert.doesNotThrow(() => verifyLocalFlyTokens(flyConfig, new Map([["FLY_DEPLOY_API_TOKEN", "FlyV1-expired"]])));
     assert.throws(
       () =>
         verifyLocalFlyTokens(
@@ -564,18 +693,17 @@ process.exit(1);
             ...flyConfig,
             env: { ...flyConfig.env, core: { ...flyConfig.env.core, DEPLOY_PROVIDER: "fly" } },
           },
-          new Map([
-            ["FLY_SANDBOX_API_TOKEN", "FlyV1-good"],
-            ["FLY_DEPLOY_API_TOKEN", "FlyV1-expired"],
-          ]),
+          new Map([["FLY_DEPLOY_API_TOKEN", "FlyV1-expired"]]),
         ),
-      /FLY_DEPLOY_API_TOKEN was rejected/,
+      (error: unknown) => {
+        assert.match((error as Error).message, /FLY_DEPLOY_API_TOKEN was rejected/);
+        assert.doesNotMatch((error as Error).message, /FlyV1-expired/);
+        return true;
+      },
     );
   } finally {
     if (prior === undefined) delete process.env.FLY_BIN;
     else process.env.FLY_BIN = prior;
-    if (priorSandboxToken === undefined) delete process.env.FLY_SANDBOX_API_TOKEN;
-    else process.env.FLY_SANDBOX_API_TOKEN = priorSandboxToken;
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -595,18 +723,15 @@ test("doctor without required local values warns-and-skips the live Slack check 
   const warned: string[] = [];
   console.warn = (...parts: unknown[]): void => void warned.push(parts.join(" "));
   try {
-    await doctorCommon({ ...config, services: ["core", "slack"] }, new Map(), { configDir: dir });
+    await doctorCommon({ ...config, services: ["core", "slack"] }, new Map(), {
+      configDir: dir,
+      allowMissingValues: true,
+    });
     assert.ok(
       warned.some((line) => line.includes("skipping the live Slack check")),
       `warned: ${warned.join(" | ")}`,
     );
-    await assert.rejects(
-      doctorCommon({ ...config, services: ["core", "slack"] }, new Map(), {
-        requiredSecretValues: true,
-        configDir: dir,
-      }),
-      /required secrets are missing/,
-    );
+    await assert.rejects(dockerDoctor({ ...config, services: ["core", "slack"] }, dir), /required secrets are missing/);
   } finally {
     console.warn = warnLog;
     if (priorFly === undefined) delete process.env.FLY_BIN;

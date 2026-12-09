@@ -1,14 +1,18 @@
-export { isBoundaryRefusal, refusalDelivery, postThenAckRunDelivery, refusalNote } from "./refusals.ts";
+export { refusalDelivery, postThenAckRunDelivery, refusalNote } from "../surfaces/refusals.ts";
 export { inlineCode, clip, sleep } from "./util.ts";
+export { safeChunks } from "./safe-cut.ts";
 export {
   decodeSlackEntities,
   resolveMentionsInText,
-  stripMention,
   neutralizeMassMentions,
+  neutralizeMentions,
+  wireMentionKeys,
   toSlackMrkdwn,
   setMentionIndex,
   isReservedMentionName,
   slackSectionBlocks,
+  plainContext,
+  blocksWithContext,
 } from "./mrkdwn.ts";
 export {
   type ActorAssertion,
@@ -24,9 +28,12 @@ export {
   isMpim,
   groupDmDisplayName,
   isExternallyShared,
+  isSameWorkspaceChannel,
+  isSameWorkspacePublicChannel,
   computeChannelAudience,
   computePublishMembers,
   allInternalChannelMembers,
+  directoryChannelMembers,
   resolveChannelMembership,
 } from "./identity.ts";
 export {
@@ -37,66 +44,59 @@ export {
   channelPrivacyChange,
   createRefreshCoalescer,
   hasContent,
+  slackFileName,
   isThreadReply,
   createThreadTracker,
+  channelThreadRef,
   dmThreadRef,
   dedupeKey,
   createDeduper,
   dedupedRun,
-  isBareStop,
-  createInFlightThreadMap,
-  maybeInterceptStop,
 } from "./message-gating.ts";
 export {
-  type SlackFile,
   MAX_ATTACHMENT_BYTES,
   isOversize,
-  type ThreadMessage,
-  collectEarlierThreadFiles,
-  isTrustedSlackHost,
   attachmentFromBytes,
   MAX_ATTACHMENTS_PER_TURN,
-  oversizeMsg,
-  downloadSlackFile,
   processInboundFiles,
+} from "../surfaces/attachments.ts";
+export {
+  type SlackFile,
+  isTrustedSlackHost,
+  downloadSlackFile,
+  stageSlackFiles,
   uploadAttachments,
   uploadFailureNote,
 } from "./attachments.ts";
 export {
-  type ApprovalActionId,
   approvalCardDestination,
   approvalMessage,
+  approvalDecisionMessage,
   type StoredApproval,
   recoveredApprovalContext,
   createApprovalRegistry,
 } from "./approval-cards.ts";
 export {
-  type AgentRequestActionId,
-  type AgentRequestDirective,
-  agentRequestMessage,
-  AGENT_REQUEST_INSTRUCTION,
-  extractAgentRequests,
-  stripAgentRequestDirectives,
-} from "./agent-requests.ts";
-export {
   encodeTs,
   decodeTs,
   REACTION_INSTRUCTION,
   REACTION_DETECT_GUIDANCE,
-  MAX_REACTIONS_PER_TURN,
   normalizeReaction,
   normalizeReactions,
   applyReactions,
+  type ReactionDirective,
+  resolveReactionTargets,
+} from "./reactions.ts";
+export {
+  MAX_REACTIONS_PER_TURN,
+  parseReactionGroup,
+  extractReactions,
+  stripReactionDirectives,
   type ReactionTally,
   summarizeReactions,
   shouldSurfaceReaction,
   buildReactionTurnText,
-  type ReactionDirective,
-  parseReactionGroup,
-  resolveReactionTargets,
-  extractReactions,
-  stripReactionDirectives,
-} from "./reactions.ts";
+} from "../surfaces/reactions.ts";
 export {
   buildContextWindow,
   type RecentMessage,
@@ -113,6 +113,10 @@ export {
 export {
   botIdentityFromEnv,
   botIdentityArgs,
+  originContext,
+  personaContinues,
+  type SurfaceMessageReader,
+  slackPersonaReplyArgs,
   slackReplyArgs,
   channelSurfaceUrl,
   channelWelcomeMessage,
@@ -130,15 +134,23 @@ export {
   deliveryCandidatesFor,
   createDeliveryTracker,
   deliverWithRetry,
+  batchPostMessageArgs,
   postWithVerify,
+  findPostedByKey,
+  recoveryVerifyOldest,
+  deliveryMetadata,
+  type DeliveryMetadata,
+  type PostedPart,
+  type PostMessageArgs,
+  SLACK_POST_SPLIT_LIMIT,
+  SLACK_TEXT_LIMIT,
 } from "./delivery.ts";
+export { statusPlaceholderKey } from "../surfaces/turn-driver.ts";
+export { DEFAULT_ACK_REACTIONS, CURATED_ACK_EMOJI } from "./ack-emoji.ts";
 export {
-  DEFAULT_ACK_REACTIONS,
-  CURATED_ACK_EMOJI,
-  stripAckPrefix,
   createAckPresenter,
-  type RunTaskView,
-  renderTaskList,
-  type TaskListPresenter,
-  createTaskListPresenter,
-} from "./presenters.ts";
+  renderGoalNotice,
+  type GoalNoticeView,
+  type GoalNoticePresenter,
+  createGoalNoticePresenter,
+} from "../surfaces/turn-presenters.ts";

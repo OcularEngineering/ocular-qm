@@ -1,7 +1,8 @@
+import { spawnSync } from "node:child_process";
 import { httpDeploymentLayerTransport, type DeploymentLayerTransport } from "../deployment-layer.ts";
 
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { CliError, bold, die, dim, errMessage, header, note, ok, step, warn } from "../log.ts";
@@ -9,7 +10,6 @@ import {
   capture,
   captureBoth,
   deploymentSecretValue,
-  isInvalidSecret,
   readEnvFile,
   resolveBuildRepoRoot,
   runInherit,
@@ -18,25 +18,34 @@ import {
   tailString,
   which,
 } from "../util.ts";
-import { manifestRef } from "../manifest.ts";
+import { manifestRef, sandboxBaseRef } from "../manifest.ts";
 import {
   brokerWiring,
   ordered,
   brandEnvOf,
   orgEnv,
+  PUBLIC_PORT,
   runnableServices,
+  hostedServiceEnv,
+  serviceHost,
   serviceDef,
   teardownOrdered,
   virtualServiceEnv,
   type LogOpts,
   type ServiceName,
 } from "../services.ts";
-import { dockerBasePort, sandboxCoreEnv, securityScreenEnv, type QmConfig } from "../config.ts";
+import { dockerBasePort, localSandboxActive, sandboxCoreEnv, securityScreenEnv, type QmConfig } from "../config.ts";
 import { discoverPlugins, type ResolvedPlugin } from "../plugins.ts";
-import { computedSecrets, runtimeSecretNames, secretsForService } from "../secrets.ts";
-import { readDeploymentState, withDeploymentLock, writeDeploymentState, type DeploymentState } from "../state.ts";
+import { computedSecrets, missingRequiredSecrets, runtimeSecretNames, secretsForService } from "../secrets.ts";
+import { doctorCommon, localDoctorSecrets } from "./doctor.ts";
+import {
+  deploymentDir,
+  readDeploymentState,
+  withDeploymentLock,
+  writeDeploymentState,
+  type DeploymentState,
+} from "../state.ts";
 
-/** Deployment-layer transport for docker: signed HTTP to the locally published core port. */
 export const dockerDeploymentLayerTransport: DeploymentLayerTransport = httpDeploymentLayerTransport({
   urlOf: (config) => new URL(`http://127.0.0.1:${dockerBasePort(config)}/v1/deployment-layer`),
 });
@@ -45,6 +54,18 @@ const safe = (s: string): string => s.replace(/[^A-Za-z0-9_.-]/g, "-");
 const ORG_LABEL_KEY = "qm.org";
 const orgLabelArgs = (ctx: DockerCtx): string[] => ["--label", `${ORG_LABEL_KEY}=${ctx.config.orgId}`];
 const baseHostPort = (ctx: DockerCtx): number => dockerBasePort(ctx.config);
+const publicHostPort = (ctx: DockerCtx): number => baseHostPort(ctx) + 2;
+const publicBindAddress = (config: QmConfig): string =>
+  ["localhost", "127.0.0.1", "[::1]"].includes(new URL(config.publicUrl).hostname) ? "127.0.0.1:" : "";
+
+function requireFrontDoorPort(config: QmConfig): void {
+  const url = new URL(config.publicUrl);
+  const port = dockerBasePort(config) + 2;
+  if (publicBindAddress(config) && Number(url.port || 80) !== port)
+    throw new CliError(
+      `publicUrl ${url.origin} must use port ${port}, where qm up publishes core's front door (QM_BASE_PORT or basePort + 2)`,
+    );
+}
 
 interface DockerCtx {
   config: QmConfig;
@@ -65,6 +86,72 @@ interface DockerCtx {
 const dockerPrefix = (config: QmConfig): string => `qm-${safe(config.orgId)}`;
 const cname = (ctx: DockerCtx, name: string): string => `${ctx.prefix}-${name}`;
 const pgVolume = (ctx: DockerCtx): string => `${ctx.prefix}-pgdata`;
+
+const localSandboxImage = (config: QmConfig): string =>
+  config.sandbox?.image ?? `${dockerPrefix(config).toLowerCase()}-sandbox-local:latest`;
+
+function localAgentSource(): Buffer {
+  const source = new URL("../../templates/aws/microvm-agent/agent.mjs", import.meta.url);
+  const packaged = new URL("../../../templates/aws/microvm-agent/agent.mjs", import.meta.url);
+  return readFileSync(existsSync(source) ? source : packaged);
+}
+
+function builtFrom(image: string): string | undefined {
+  try {
+    return capture("docker", [
+      "image",
+      "inspect",
+      "-f",
+      '{{index .Config.Labels "qm.local-sandbox-base"}}',
+      image,
+    ]).trim();
+  } catch {
+    return undefined;
+  }
+}
+
+function ensureLocalSandboxImage(config: QmConfig): string {
+  const image = localSandboxImage(config);
+  if (config.sandbox?.image) return image;
+  const base = sandboxBaseRef();
+  if (builtFrom(image) === base) return image;
+  const dir = mkdtempSync(join(tmpdir(), "qm-local-sandbox-"));
+  try {
+    writeFileSync(join(dir, "agent.mjs"), localAgentSource());
+    writeFileSync(
+      join(dir, "Dockerfile"),
+      `ARG BASE\nFROM \${BASE}\nCOPY agent.mjs /opt/qm/agent.mjs\nENV HOME=/root\nWORKDIR /root\nEXPOSE 8080\nCMD ["node", "/opt/qm/agent.mjs"]\n`,
+    );
+    dockerInherit([
+      "build",
+      "--build-arg",
+      `BASE=${base}`,
+      "--label",
+      `qm.local-sandbox-base=${base}`,
+      "-t",
+      image,
+      dir,
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  return image;
+}
+
+export function hostDockerSocket(): { path: string; gid?: string } {
+  const configured = process.env.DOCKER_HOST?.trim();
+  if (configured && !configured.startsWith("unix://")) {
+    throw new CliError('sandbox.backend "local" requires a Unix Docker socket');
+  }
+  const path = configured?.slice("unix://".length) || "/var/run/docker.sock";
+  let gid: string | undefined;
+  try {
+    gid = String(statSync(path).gid);
+  } catch {
+    throw new CliError(`sandbox.backend "local" cannot read the Docker socket at ${path}`);
+  }
+  return { path, ...(gid ? { gid } : {}) };
+}
 
 function requireDocker(): void {
   if (!which("docker")) die("docker not found on PATH (the docker target needs a running Docker daemon).");
@@ -144,9 +231,8 @@ function resolveImage(ctx: DockerCtx, service: ServiceName): string {
     const dockerfile = join(root, "deploy", service, "Dockerfile");
     if (!existsSync(dockerfile)) throw new CliError(`no Dockerfile at ${dockerfile}`);
     const tag = `qm-${service}:local`;
-    const buildArgs: string[] = [];
     step(`building ${service} from ${dockerfile}`);
-    dockerInherit(["build", "-f", dockerfile, "-t", tag, ...buildArgs, root]);
+    dockerInherit(["build", "-f", dockerfile, "-t", tag, root]);
     return tag;
   }
   const ref = imageRef(ctx, service);
@@ -183,7 +269,7 @@ function externalDatabaseUrl(ctx: DockerCtx): string | undefined {
   return process.env.DATABASE_URL ?? readEnvValue(ctx.envFile, "DATABASE_URL");
 }
 
-function ensurePostgres(ctx: DockerCtx, dryRun: boolean): string {
+async function ensurePostgres(ctx: DockerCtx, dryRun: boolean): Promise<string> {
   const fromEnv = externalDatabaseUrl(ctx);
   if (fromEnv) {
     step("Postgres: using DATABASE_URL from the environment");
@@ -194,10 +280,10 @@ function ensurePostgres(ctx: DockerCtx, dryRun: boolean): string {
   const url = (password: string): string => `postgres://postgres:${password}@pg:5432/qm`;
 
   if (dryRun) {
-    step(`Postgres: would run ${pgName} (image postgres:16, volume ${pgVolume(ctx)})`);
+    step(`Postgres: would run ${pgName} (image pgvector/pgvector:0.8.1-pg16, volume ${pgVolume(ctx)})`);
     return url(readDeploymentState(ctx.config.orgId)?.pgPassword ?? "<generated>");
   }
-  return withDeploymentLock(ctx.config.orgId, () => {
+  return withDeploymentLock(join(deploymentDir(ctx.config.orgId), "up.lock"), async () => {
     const state = readDeploymentState(ctx.config.orgId);
     let password: string;
     const existing = pgContainerPassword(ctx);
@@ -241,7 +327,7 @@ function ensurePostgres(ctx: DockerCtx, dryRun: boolean): string {
           "POSTGRES_DB=qm",
           "-v",
           `${pgVolume(ctx)}:/var/lib/postgresql/data`,
-          "postgres:16",
+          "pgvector/pgvector:0.8.1-pg16",
         ]);
       } finally {
         secretFile.cleanup();
@@ -287,19 +373,18 @@ export function dockerServiceEnv(config: QmConfig, service: ServiceName): Record
   const def = serviceDef(service);
   const out: Record<string, string> = {
     [def.docker.portEnv]: String(def.docker.internalPort),
-    CORE_API_URL: "http://core:8080",
-    ...orgEnv(service, config.orgId, config.publicUrl, config.services.includes("portal"), brandEnvOf(config)),
+    ...orgEnv(service, config.orgId, config.publicUrl, brandEnvOf(config)),
   };
-  if (service === "portal") {
-    if (config.services.includes("web-ui")) out.WEB_UI_UPSTREAM = "http://web-ui:8080";
-    if (config.services.includes("admin")) out.ADMIN_UPSTREAM = "http://admin:8080";
+  if (service !== "core") return { ...out, CORE_API_URL: "http://core:8080" };
+  if (localSandboxActive(config)) {
+    out.DOCKER_HOST = "unix:///var/run/docker.sock";
+    out.QM_CORE_CONTAINER = `${dockerPrefix(config)}-core`;
   }
   if (config.services.includes("auth")) {
     Object.assign(
       out,
-      brokerWiring(service, {
+      brokerWiring({
         publicUrl: config.publicUrl,
-        authBaseUrl: "http://auth:8080",
         ...(config.env.auth?.AUTH_ALLOWED_EMAIL_DOMAIN
           ? { allowedEmailDomain: config.env.auth.AUTH_ALLOWED_EMAIL_DOMAIN }
           : {}),
@@ -313,29 +398,21 @@ function serviceEnv(ctx: DockerCtx, service: ServiceName): Record<string, string
   const { config } = ctx;
   const out: Record<string, string> = {};
   if (ctx.signingSecret) out.CORE_SIGNING_SECRET = ctx.signingSecret;
+  Object.assign(out, dockerServiceEnv(config, service));
   if (service === "core") {
-    Object.assign(
-      out,
-      orgEnv("core", config.orgId, config.publicUrl, config.services.includes("portal"), brandEnvOf(config)),
-    );
-    out.PORT = "8080";
     out.DATA_DIR = "/data";
-    out.SESSION_STORE = "postgres";
-    out.RUN_STORE = "postgres";
     out.DATABASE_URL = ctx.databaseUrl;
     if (config.model) out.PI_MODEL = config.model;
     if (config.modelProvider) out.MODEL_PROVIDER = config.modelProvider;
     const layerSubs = existingLayerSubdirs(ctx);
     if (layerSubs.length) out.DEPLOYMENT_LAYER = "/layer";
     Object.assign(out, ctx.sandboxEnv);
-  } else {
-    Object.assign(out, dockerServiceEnv(config, service));
   }
   const virtualEnv = service === "core" ? virtualServiceEnv(config.services, config.env) : {};
   const env = {
     ...out,
     ...virtualEnv,
-    ...config.env[service],
+    ...hostedServiceEnv(config.services, config.env, service),
     ...(service === "core" ? securityScreenEnv(config) : {}),
     ...secretValues(ctx, service),
   };
@@ -353,7 +430,8 @@ function serviceEnv(ctx: DockerCtx, service: ServiceName): Record<string, string
 
 function secretEnvKeys(ctx: DockerCtx, service: string): Set<string> {
   const keys = new Set(Object.keys(secretValues(ctx, service)));
-  if (ctx.signingSecret) keys.add("CORE_SIGNING_SECRET");
+  const plugin = ctx.config.plugins.find((entry) => entry.name === service);
+  if (ctx.signingSecret && plugin?.coreAccess !== false) keys.add("CORE_SIGNING_SECRET");
   if (service === "core") {
     keys.add("DATABASE_URL");
     for (const key of ctx.sandboxSecretKeys) keys.add(key);
@@ -406,6 +484,8 @@ function runArgs(ctx: DockerCtx, service: ServiceName, image: string): { args: s
     ctx.network,
     "--network-alias",
     service,
+    "--network-alias",
+    `${cname(ctx, service)}.internal`,
     "--restart",
     "no",
   ];
@@ -414,10 +494,17 @@ function runArgs(ctx: DockerCtx, service: ServiceName, image: string): { args: s
     args.push("-v", `${ctx.prefix}-coredata:/data`);
     for (const m of layerMounts(ctx)) args.push("-v", m);
     for (const m of skillMounts(ctx)) args.push("-v", m);
+    if (localSandboxActive(ctx.config)) {
+      const socket = hostDockerSocket();
+      args.push("--sysctl", "net.ipv4.ip_forward=0");
+      args.push("-v", `${socket.path}:/var/run/docker.sock`);
+      if (socket.gid) args.push("--group-add", socket.gid);
+    }
   }
   if (def.docker.hostPortOffset !== undefined) {
     args.push("-p", `${baseHostPort(ctx) + def.docker.hostPortOffset}:${def.docker.internalPort}`);
   }
+  if (service === "core") args.push("-p", `${publicBindAddress(ctx.config)}${publicHostPort(ctx)}:${PUBLIC_PORT}`);
   args.push(image);
   return { args, cleanup };
 }
@@ -439,22 +526,42 @@ function noteLogTail(name: string, logs: string): void {
   note(tailString(logs, 25));
 }
 
+function frontDoorProbe(name: string): string | null {
+  const r = spawnSync(
+    "docker",
+    [
+      "exec",
+      name,
+      "node",
+      "-e",
+      `fetch("http://127.0.0.1:${PUBLIC_PORT}/healthz").then((r) => process.exit(r.ok ? 0 : (console.error("HTTP " + r.status), 1)), (e) => (console.error(e.message), process.exit(1)))`,
+    ],
+    { encoding: "utf8" },
+  );
+  return r.status === 0 ? null : `${r.stderr ?? ""}${r.stdout ?? ""}`.trim() || `docker exec exited ${r.status}`;
+}
+
 async function waitReady(ctx: DockerCtx, service: ServiceName): Promise<void> {
-  const def = serviceDef(service);
   const name = cname(ctx, service);
+  let last = "no log line matched yet";
   for (let i = 0; i < 90; i++) {
-    const logs = captureBoth("docker", ["logs", name]);
-    if (def.readiness.test(logs)) {
+    const ready =
+      service === "core"
+        ? (last = frontDoorProbe(name) ?? "") === ""
+        : serviceDef(service).readiness.test(captureBoth("docker", ["logs", name]));
+    if (ready) {
       persistRestart(name);
       return;
     }
     if (!containerRunning(name)) {
+      const logs = captureBoth("docker", ["logs", name]);
       noteLogTail(name, logs);
       throw new CliError(`${service} exited before becoming ready (see logs above)`);
     }
     await sleep(1000);
   }
-  throw new CliError(`${service} did not become ready in 90s`);
+  noteLogTail(name, captureBoth("docker", ["logs", name]));
+  throw new CliError(`${service} did not become ready in 90s (last check: ${last})`);
 }
 
 async function waitPluginUp(name: string): Promise<void> {
@@ -471,7 +578,13 @@ async function waitPluginUp(name: string): Promise<void> {
 function buildCtx(
   config: QmConfig,
   configDir: string,
-  opts: { sandboxDir?: string; buildFrom: boolean; buildFromPath?: string; envFile?: string },
+  opts: {
+    sandboxDir?: string;
+    buildFrom: boolean;
+    buildFromPath?: string;
+    envFile?: string;
+    localSandboxImage?: string;
+  },
 ): DockerCtx {
   const prefix = dockerPrefix(config);
   const envFile = opts.envFile ? resolve(opts.envFile) : join(configDir, ".env");
@@ -493,7 +606,10 @@ function buildCtx(
   if (signingSecret) ctx.signingSecret = signingSecret;
   const lookup = (name: string): string | undefined => deploymentSecretValue(name, readEnvValue(ctx.envFile, name));
   const sb = sandboxCoreEnv(config, lookup);
-  ctx.sandboxEnv = sb.env;
+  ctx.sandboxEnv = {
+    ...sb.env,
+    ...(opts.localSandboxImage ? { LOCAL_SANDBOX_IMAGE: opts.localSandboxImage } : {}),
+  };
   ctx.missingSandboxSecrets = sb.missingSecrets;
   if (opts.buildFrom) ctx.repoRoot = resolveBuildRepoRoot(opts.buildFromPath, runnableServices(config.services));
   return ctx;
@@ -512,14 +628,20 @@ function warnUnforwardedEnvKeys(ctx: DockerCtx): void {
   );
 }
 
-function missingRequiredOperatorSecrets(ctx: DockerCtx): string[] {
-  const lookup = (name: string): string | undefined => deploymentSecretValue(name, readEnvValue(ctx.envFile, name));
-  return computedSecrets(ctx.config)
-    .filter(
-      (secret) =>
-        secret.required && secret.managedBy === "operator" && isInvalidSecret(secret.name, lookup(secret.name)),
-    )
-    .map((secret) => secret.name);
+function missingRequiredOperatorSecrets(config: QmConfig, values: ReadonlyMap<string, string>): string[] {
+  return missingRequiredSecrets(
+    computedSecrets(config).filter((secret) => secret.managedBy === "operator"),
+    (name) => deploymentSecretValue(name, values.get(name)),
+  );
+}
+
+export async function dockerDoctor(config: QmConfig, configDir: string, envFile?: string): Promise<void> {
+  const values = localDoctorSecrets(configDir, envFile);
+  requireFrontDoorPort(config);
+  const missing = missingRequiredOperatorSecrets(config, values);
+  if (missing.length) throw new CliError(`required secrets are missing or placeholders: ${missing.join(", ")}`);
+  step("required operator secret values: ok");
+  await doctorCommon(config, values, { configDir });
 }
 
 export async function dockerUp(
@@ -527,12 +649,15 @@ export async function dockerUp(
   configDir: string,
   opts: { sandboxDir?: string; buildFrom?: boolean; buildFromPath?: string; envFile?: string; dryRun?: boolean } = {},
 ): Promise<void> {
+  requireFrontDoorPort(config);
   if (!opts.dryRun) requireDocker();
+  const resolvedLocalImage = localSandboxActive(config) ? localSandboxImage(config) : undefined;
   const ctx = buildCtx(config, configDir, {
     sandboxDir: opts.sandboxDir,
     buildFrom: opts.buildFrom ?? false,
     buildFromPath: opts.buildFromPath,
     envFile: opts.envFile,
+    ...(resolvedLocalImage ? { localSandboxImage: resolvedLocalImage } : {}),
   });
   const plugins = discoverPlugins(configDir, config).plugins;
 
@@ -542,17 +667,23 @@ export async function dockerUp(
   for (const name of ctx.missingSandboxSecrets) {
     warn(`sandbox.secretEnv "${name}" has no value in .env or the environment — it won't be set in the sandbox.`);
   }
-  const missingRequired = missingRequiredOperatorSecrets(ctx);
+  const missingRequired = missingRequiredOperatorSecrets(
+    ctx.config,
+    ctx.envFile ? readEnvFile(ctx.envFile) : new Map(),
+  );
   if (opts.dryRun && missingRequired.length) {
     warn(`MISSING required secrets — add them to .env before up: ${missingRequired.join(", ")}`);
   }
 
   if (opts.dryRun) {
-    ctx.databaseUrl = ensurePostgres(ctx, true);
+    ctx.databaseUrl = await ensurePostgres(ctx, true);
     step(`network: ${ctx.network}`);
+    if (resolvedLocalImage) step(`sandbox: local image ${resolvedLocalImage}`);
     for (const def of ordered(runnableServices(config.services))) {
       const ports =
-        def.docker.hostPortOffset !== undefined ? ` (host :${baseHostPort(ctx) + def.docker.hostPortOffset})` : "";
+        def.docker.hostPortOffset !== undefined
+          ? ` (host :${baseHostPort(ctx) + def.docker.hostPortOffset}${def.name === "core" ? `, public :${publicHostPort(ctx)}` : ""})`
+          : "";
       step(
         `${def.name}: image ${ctx.buildFrom ? `build deploy/${def.name}/Dockerfile` : imageRef(ctx, def.name)}${ports}`,
       );
@@ -582,8 +713,9 @@ export async function dockerUp(
     );
   }
 
+  if (localSandboxActive(config)) ensureLocalSandboxImage(config);
   ensureNetwork(ctx);
-  ctx.databaseUrl = ensurePostgres(ctx, false);
+  ctx.databaseUrl = await ensurePostgres(ctx, false);
   if (!externalDatabaseUrl(ctx)) await waitPostgres(ctx);
 
   for (const def of ordered(runnableServices(config.services))) {
@@ -618,14 +750,14 @@ export async function dockerUp(
       "no",
     ];
     const wiring = {
-      CORE_API_URL: "http://core:8080",
-      ...orgEnv(p.name, config.orgId, config.publicUrl, config.services.includes("portal"), brandEnvOf(config)),
+      ...(p.coreAccess === false ? {} : { CORE_API_URL: "http://core:8080" }),
+      ...orgEnv(p.name, config.orgId, config.publicUrl, brandEnvOf(config)),
       PORT: "8080",
     };
     const env = {
       ...wiring,
       ...p.env,
-      ...(ctx.signingSecret ? { CORE_SIGNING_SECRET: ctx.signingSecret } : {}),
+      ...(ctx.signingSecret && p.coreAccess !== false ? { CORE_SIGNING_SECRET: ctx.signingSecret } : {}),
       ...secretValues(ctx, p.name),
     };
     const cleanup = pushEnvArgs(args, env, secretEnvKeys(ctx, p.name));
@@ -645,15 +777,10 @@ export async function dockerUp(
 function printUrls(ctx: DockerCtx): void {
   note("");
   ok(`stack up — ${ctx.config.orgId}`);
-  const has = (s: ServiceName): boolean => ctx.config.services.includes(s);
-  const url = (s: ServiceName): string =>
-    `http://localhost:${baseHostPort(ctx) + serviceDef(s).docker.hostPortOffset!}`;
-  if (has("portal")) note(`   portal : ${url("portal")}  (public front door)`);
-  if (has("auth"))
-    note(`   auth   : ${url("portal")}/idp/authorize  (sign-in broker, published only through the portal)`);
-  if (has("web-ui")) note(`   web-ui : ${url("web-ui")}`);
-  if (has("admin")) note(`   admin  : ${url("admin")}/admin`);
-  note(`   core   : ${url("core")}`);
+  note(
+    `   web    : http://localhost:${publicHostPort(ctx)}  (web UI and sign-in${ctx.config.services.includes("auth") ? "; qm admin-login prints an administrator sign-in link" : ""})`,
+  );
+  note(`   core   : http://localhost:${baseHostPort(ctx)}`);
   note(`   status : qm status   ·   logs: qm logs core   ·   stop: qm down`);
 }
 
@@ -688,8 +815,8 @@ export async function dockerLogs(config: QmConfig, service: string | undefined, 
   const tail = String(opts.tail ?? 200);
 
   if (service) {
-    const resolved = service === "slack" ? "core" : service;
-    if (service === "slack") note("slack is a virtual service; showing core logs");
+    const resolved = serviceHost(service);
+    if (resolved !== service) note(`${service} runs in ${resolved}; showing ${resolved} logs`);
     const name = `${prefix}-${resolved}`;
     if (!containerExists(name)) die(`no container ${name} (is the stack up? services: ${config.services.join(", ")})`);
     const args = ["logs", "--tail", tail];
@@ -738,7 +865,9 @@ export async function dockerDown(config: QmConfig, opts: { purge?: boolean } = {
   if (opts.purge) {
     warn("purging the network and Postgres volume (durable data will be lost)");
     docker(["network", "rm", prefix], /not found|No such/);
-    docker(["volume", "rm", `${prefix}-pgdata`, `${prefix}-coredata`], /No such volume|not found|in use/);
+    const volumes = new Set(capture("docker", ["volume", "ls", "-q", "--filter", `name=${prefix}-`]).split("\n"));
+    const purge = [`${prefix}-pgdata`, `${prefix}-coredata`].filter((name) => volumes.has(name));
+    if (purge.length) docker(["volume", "rm", ...purge]);
   }
   ok("down.");
 }

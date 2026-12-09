@@ -1,0 +1,1 @@
+FROM docker.io/chainguard/minio:latest-dev@sha256:a88fcd5ffb79286461664b603877022639b1d999ce5a9af703bc95b7d1c23bcd

@@ -1,14 +1,14 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
-import { leasesDir, poolStore } from "./pool.ts";
-import { pidAlive } from "./proc.ts";
+import { leasesDir, listSlots, poolStore, portSlotCount, slotPorts } from "./pool.ts";
+import { pidAlive, portAvailable } from "./proc.ts";
 import { fileMtimeEpoch, formatAge, nowEpoch, todayYmd } from "./util.ts";
 import type { LeaseInfo } from "./types.ts";
 
 export const HEARTBEAT_INTERVAL_MS = 15_000;
 const HEARTBEAT_STALE_SEC = 90;
-const CHILD_PID_FILES = ["core.pid", "slack.pid", "web.pid", "admin.pid", "portal.pid"];
+const CHILD_PID_FILES = ["core.pid", "slack.pid", "web.pid", "portal.pid"];
 
 export function lockDir(slot: string, store = poolStore()): string {
   return join(leasesDir(store), `${slot}.lock`);
@@ -21,6 +21,31 @@ export function claimSlotLock(slot: string, store = poolStore()): boolean {
   } catch {
     return false;
   }
+}
+
+export async function claimSlotPorts(slot: string, store = poolStore()): Promise<boolean> {
+  const ports = slotPorts(slot);
+  if (!claimSlotLock(slot, store)) return false;
+  let available = false;
+  try {
+    available = (await Promise.all(Object.values(ports).map(portAvailable))).every(Boolean);
+    return available;
+  } finally {
+    if (!available) releaseSlotLock(slot, store);
+  }
+}
+
+export async function claimPortSlot(exclude: Set<string>, store = poolStore()): Promise<string | null> {
+  const configured = new Set(listSlots(store));
+  const capacity = portSlotCount();
+  for (const useConfigured of [false, true]) {
+    for (let num = 1; num <= capacity; num++) {
+      const slot = `pool${num}`;
+      if (configured.has(slot) !== useConfigured || exclude.has(slot)) continue;
+      if (await claimSlotPorts(slot, store)) return slot;
+    }
+  }
+  return null;
 }
 
 export function releaseSlotLock(slot: string, store = poolStore()): void {
@@ -148,11 +173,12 @@ export function leaseStale(lease: LeaseInfo): boolean {
   if (lease.heartbeat) {
     return !heartbeatFresh(lease) && !supervisorAlive(lease) && !anyChildAlive(lease.lockDir);
   }
-  if (lease.meta.booting === "1") {
-    if (pidAlive(Number(lease.meta.owner_pid ?? 0))) return false;
-    return !anyChildAlive(lease.lockDir);
-  }
+  if (bootingUnderLiveOwner(lease)) return false;
   return !anyChildAlive(lease.lockDir);
+}
+
+export function bootingUnderLiveOwner(lease: LeaseInfo): boolean {
+  return lease.meta.booting === "1" && pidAlive(Number(lease.meta.owner_pid ?? 0));
 }
 
 export function leaseStartedEpoch(lease: LeaseInfo): number {
@@ -175,6 +201,7 @@ export function leaseReclaimReason(lease: LeaseInfo, nowSec = nowEpoch()): strin
     return "supervisor dead, heartbeat stale";
   }
   if (lease.heartbeat) return null;
+  if (bootingUnderLiveOwner(lease)) return null;
   if (day !== todayYmd(nowSec)) return `started on ${day}, not today`;
   if (age > RECLAIM_AFTER_SEC) return `age ${formatAge(age)} exceeds ${formatAge(RECLAIM_AFTER_SEC)}`;
   return null;

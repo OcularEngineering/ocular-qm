@@ -1,20 +1,29 @@
 import type { ProcessSandbox, ProcessState, SandboxHandle } from "../sandbox/sandbox.ts";
-import type { ProcessRegistry, ProcessStatus } from "../processes/process-registry.ts";
+import type { JobStarter, ProcessRecord, ProcessRegistry, ProcessStatus } from "../processes/process-registry.ts";
+import type { ProcessCredentialFiles } from "../credentials/execute-files.ts";
 import { awaitProcessExit } from "../sandbox/await-process-exit.ts";
-import { pollProcess, processIsGone } from "../sandbox/process-poll.ts";
-import { redactCommand } from "../sandbox/exec-process-session.ts";
+import { pollProcess } from "../sandbox/process-poll.ts";
+import { ProcessSessionGoneError, redactCommand } from "../sandbox/exec-process-session.ts";
 import { CONFIG_DEFAULTS } from "../config.ts";
+import { createExactSecretValueMasker } from "../security/secret-masking.ts";
+import { withCleanup } from "../util/errors.ts";
+import { SandboxAccessError } from "../sandbox/sandbox-resources.ts";
 
 export interface BackgroundExecBrokerDeps {
   sandbox: ProcessSandbox;
   registry: ProcessRegistry;
+  provisionSandbox?: (id: string) => Promise<SandboxHandle>;
+  onExit?: (handle: SandboxHandle, processId: string) => Promise<void>;
   scopeId: string;
   sessionRef?: string;
+  runId?: string;
+  starter?: JobStarter;
   ttlMs?: number;
   ttlMaxMs?: number;
   pollMs?: number;
   termGraceMs?: number;
   killGraceMs?: number;
+  assertComputerUsable?: (sandboxId: string | undefined) => Promise<void>;
 }
 
 export interface BackgroundStartResult {
@@ -41,7 +50,7 @@ export interface BackgroundStopResult {
 export interface BackgroundJobSummary {
   processId: string;
   command: string;
-  status: ProcessState;
+  purpose?: string;
   registryStatus: ProcessStatus;
   startedAt: number;
 }
@@ -52,8 +61,22 @@ export interface BackgroundWriteResult {
   status: ProcessState;
 }
 
+export interface BackgroundCredentials {
+  env: Record<string, string>;
+  secrets: readonly string[];
+  files?: ProcessCredentialFiles;
+  release?: () => Promise<void>;
+}
+
 export interface BackgroundExecBroker {
-  start(handle: SandboxHandle, command: string, ttlMs?: number): Promise<BackgroundStartResult>;
+  handleFor?(processId: string): Promise<SandboxHandle | null>;
+  start(
+    handle: SandboxHandle,
+    command: string,
+    purpose: string,
+    ttlMs?: number,
+    credentials?: BackgroundCredentials,
+  ): Promise<BackgroundStartResult>;
   poll(
     handle: SandboxHandle,
     processId: string,
@@ -70,11 +93,6 @@ const DEFAULT_MAX_BYTES = 64 * 1024;
 const DEFAULT_TERM_GRACE_MS = 2_000;
 const DEFAULT_KILL_GRACE_MS = 1_000;
 
-function stateFromRow(status: ProcessStatus): ProcessState {
-  if (status === "running") return { state: "running" };
-  return { state: "exited", code: status === "reaped" ? 143 : 0 };
-}
-
 export function createBackgroundBroker(deps: BackgroundExecBrokerDeps): BackgroundExecBroker {
   const POLL_MS = deps.pollMs ?? 5_000;
   const defaultTtlMs = deps.ttlMs ?? DEFAULT_TTL_MS;
@@ -82,21 +100,45 @@ export function createBackgroundBroker(deps: BackgroundExecBrokerDeps): Backgrou
   const termGraceMs = deps.termGraceMs ?? DEFAULT_TERM_GRACE_MS;
   const killGraceMs = deps.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
 
+  const exited = async (handle: SandboxHandle, processId: string, status: ProcessStatus = "exited") => {
+    await deps.registry.markStatus(processId, status);
+    await deps.onExit?.(handle, processId);
+  };
+  const assertSteerable = async (rec: ProcessRecord) => {
+    if (deps.starter?.botActor !== true || !rec.credentialsPending) return;
+    if ((await deps.registry.credentialFiles(rec.processId))?.sources.some((source) => source.writeback))
+      throw new Error("a bot's turn can't send input to or stop a background job that saves a sign-in");
+  };
   return {
-    async start(handle, command, ttlMs): Promise<BackgroundStartResult> {
+    async handleFor(processId) {
+      const rec = await deps.registry.get(processId);
+      if (!rec || rec.scopeId !== deps.scopeId || rec.kind !== "background") throw new Error("no such background job");
+      if (!rec.sandboxId) throw new Error("this background job has no recorded computer and can no longer be reached");
+      if (!deps.provisionSandbox) throw new Error("background job sandbox is unavailable");
+      return deps.provisionSandbox(rec.sandboxId);
+    },
+    async start(handle, command, purpose, ttlMs, credentials): Promise<BackgroundStartResult> {
+      if (!purpose?.trim()) throw new Error("background start requires a short purpose describing the job");
+      const sandboxId = handle.resourceId;
+      if (!sandboxId)
+        throw new Error("background jobs need a lasting computer; this computer is discarded when the turn ends");
+      purpose = redactCommand(purpose.replace(/\s+/g, " ").trim(), handle.env);
       const ttl = Math.min(ttlMs ?? defaultTtlMs, maxTtlMs);
 
       const normalized = `bg: ${command.replace(/\s+/g, " ").trim()}`;
       const redacted = redactCommand(normalized, handle.env);
 
       let processId =
-        redacted === normalized
-          ? ((await deps.registry.listByScope(deps.scopeId)).find(
-              (r) => r.kind === "background" && r.command === redacted && r.status === "running",
-            )?.processId ?? null)
+        redacted === normalized && !credentials && deps.starter
+          ? await deps.registry.runningJobStartedBy(deps.starter, {
+              scopeId: deps.scopeId,
+              sandboxId,
+              command: redacted,
+            })
           : null;
 
       if (processId) {
+        await deps.assertComputerUsable?.(sandboxId);
         const existingProcessId = processId;
         try {
           const read = await deps.sandbox.readProcess(handle, existingProcessId, {
@@ -105,11 +147,11 @@ export function createBackgroundBroker(deps: BackgroundExecBrokerDeps): Backgrou
             waitMs: 0,
           });
           if (read.status.state === "exited") {
-            await deps.registry.markStatus(existingProcessId, "exited");
+            await exited(handle, existingProcessId);
             processId = null;
           }
         } catch (error) {
-          if (!processIsGone(error)) throw error;
+          if (!(error instanceof ProcessSessionGoneError)) throw error;
           await deps.registry.delete(existingProcessId);
           processId = null;
         }
@@ -121,25 +163,68 @@ export function createBackgroundBroker(deps: BackgroundExecBrokerDeps): Backgrou
           maxBytes: DEFAULT_MAX_BYTES,
           waitMs: 0,
         });
-        if (read.status.state === "exited") await deps.registry.markStatus(processId, "exited");
-        return { processId, output: read.chunks, cursor: read.cursor, status: read.status, reattached: true };
+        if (read.status.state === "exited") await exited(handle, processId);
+        return {
+          processId,
+          output: read.chunks,
+          cursor: read.cursor,
+          status: read.status,
+          reattached: true,
+        };
       }
 
-      ({ processId } = await deps.sandbox.startProcess(handle, command, {
-        env: { PYTHONUNBUFFERED: "1" },
-      }));
-      await deps.registry.register({
-        processId,
-        scopeId: deps.scopeId,
-        kind: "background",
-        command: redacted,
-        ttlMs: ttl,
-        ...(deps.sessionRef ? { sessionRef: deps.sessionRef } : {}),
-      });
+      let launched = false;
+      try {
+        const mask = createExactSecretValueMasker(credentials?.secrets ?? []);
+        const register = async (id: string): Promise<void> => {
+          launched = true;
+          await deps.registry.register({
+            processId: id,
+            scopeId: deps.scopeId,
+            sandboxId,
+            kind: "background",
+            command: redacted,
+            purpose,
+            ttlMs: ttl,
+            ...(deps.sessionRef ? { sessionRef: deps.sessionRef } : {}),
+            ...(deps.runId ? { runId: deps.runId } : {}),
+            ...(credentials?.files ? { credentialFiles: credentials.files } : {}),
+          });
+        };
+        const startOptions = { env: { PYTHONUNBUFFERED: "1", ...credentials?.env } };
+        if (deps.sandbox.startRegisteredProcess) {
+          ({ processId } = await deps.sandbox.startRegisteredProcess(handle, command, register, startOptions));
+        } else {
+          ({ processId } = await deps.sandbox.startProcess(handle, command, startOptions));
+          launched = true;
+          await register(processId);
+        }
+        try {
+          await deps.assertComputerUsable?.(sandboxId);
+        } catch (error) {
+          const startedProcessId = processId;
+          return withCleanup(
+            () => Promise.reject(error),
+            async () => {
+              await deps.sandbox.signalProcess(handle, startedProcessId, "KILL");
+              await exited(handle, startedProcessId, "reaped");
+            },
+          );
+        }
 
-      const { output, cursor, status } = await pollProcess(deps.sandbox, handle, processId, { deadlineMs: POLL_MS });
-      if (status.state === "exited") await deps.registry.markStatus(processId, "exited");
-      return { processId, output, cursor, status, reattached: false };
+        const { output, cursor, status } = await pollProcess(deps.sandbox, handle, processId, {
+          deadlineMs: POLL_MS,
+        });
+        if (status.state === "exited") await exited(handle, processId);
+        return { processId, output: mask(output), cursor, status, reattached: false };
+      } catch (error) {
+        return withCleanup(
+          () => Promise.reject(error),
+          async () => {
+            if (!launched) await credentials?.release?.();
+          },
+        );
+      }
     },
 
     async poll(handle, processId, opts): Promise<BackgroundPollResult> {
@@ -147,12 +232,16 @@ export function createBackgroundBroker(deps: BackgroundExecBrokerDeps): Backgrou
       if (!rec || rec.scopeId !== deps.scopeId || rec.kind !== "background") {
         throw new Error("no such background job");
       }
+      if (rec.sandboxId && rec.sandboxId !== handle.resourceId) {
+        if (!deps.provisionSandbox) throw new Error("background job sandbox is unavailable");
+        handle = await deps.provisionSandbox(rec.sandboxId);
+      }
       const read = await deps.sandbox.readProcess(handle, processId, {
         sinceCursor: opts?.sinceCursor ?? 0,
         maxBytes: opts?.maxBytes ?? DEFAULT_MAX_BYTES,
         waitMs: opts?.waitMs ?? 0,
       });
-      if (read.status.state === "exited") await deps.registry.markStatus(processId, "exited");
+      if (read.status.state === "exited") await exited(handle, processId);
       return { processId, chunks: read.chunks, cursor: read.cursor, status: read.status };
     },
 
@@ -161,9 +250,14 @@ export function createBackgroundBroker(deps: BackgroundExecBrokerDeps): Backgrou
       if (!rec || rec.scopeId !== deps.scopeId || rec.kind !== "background") {
         throw new Error("no such background job");
       }
+      await assertSteerable(rec);
+      if (rec.sandboxId && rec.sandboxId !== handle.resourceId) {
+        if (!deps.provisionSandbox) throw new Error("background job sandbox is unavailable");
+        handle = await deps.provisionSandbox(rec.sandboxId);
+      }
       await deps.sandbox.writeStdin(handle, processId, data);
       const read = await deps.sandbox.readProcess(handle, processId, { sinceCursor: 0, maxBytes: 1, waitMs: 0 });
-      if (read.status.state === "exited") await deps.registry.markStatus(processId, "exited");
+      if (read.status.state === "exited") await exited(handle, processId);
       return { processId, bytes: data.length, status: read.status };
     },
 
@@ -172,23 +266,40 @@ export function createBackgroundBroker(deps: BackgroundExecBrokerDeps): Backgrou
       if (!rec || rec.scopeId !== deps.scopeId || rec.kind !== "background") {
         throw new Error("no such background job");
       }
+      await assertSteerable(rec);
+      if (rec.sandboxId && rec.sandboxId !== handle.resourceId) {
+        if (!deps.provisionSandbox) throw new Error("background job sandbox is unavailable");
+        handle = await deps.provisionSandbox(rec.sandboxId);
+      }
       await deps.sandbox.signalProcess(handle, processId, signal);
       let status = await awaitProcessExit(deps.sandbox, handle, processId, termGraceMs);
       if (status.state !== "exited" && signal !== "KILL") {
         await deps.sandbox.signalProcess(handle, processId, "KILL");
         status = await awaitProcessExit(deps.sandbox, handle, processId, killGraceMs);
       }
-      if (status.state === "exited") await deps.registry.markStatus(processId, "exited");
+      if (status.state === "exited") await exited(handle, processId);
       return { processId, status, stopped: status.state === "exited" };
     },
 
     async list(): Promise<BackgroundJobSummary[]> {
-      return (await deps.registry.listByScope(deps.scopeId))
-        .filter((r) => r.kind === "background")
+      const jobs = (await deps.registry.listByScope(deps.scopeId)).filter((r) => r.kind === "background");
+      const usable = await Promise.all(
+        jobs.map((r) =>
+          (deps.assertComputerUsable?.(r.sandboxId) ?? Promise.resolve()).then(
+            () => true,
+            (error: unknown) => {
+              if (error instanceof SandboxAccessError) return false;
+              throw error;
+            },
+          ),
+        ),
+      );
+      return jobs
+        .filter((_, i) => usable[i])
         .map((r) => ({
           processId: r.processId,
           command: r.command,
-          status: stateFromRow(r.status),
+          ...(r.purpose ? { purpose: r.purpose } : {}),
           registryStatus: r.status,
           startedAt: r.startedAt,
         }));

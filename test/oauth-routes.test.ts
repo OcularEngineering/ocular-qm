@@ -7,10 +7,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import { createServer } from "../src/api/server.ts";
-import { buildApp, type BuiltApp } from "../src/wiring.ts";
+import { type Core } from "../src/wiring.ts";
+import { buildApp, testCore } from "./support/build-app.ts";
 import { signRequest } from "../src/auth/source-auth.ts";
-import { PROVIDERS, type FetchLike } from "../src/connectors/oauth.ts";
+import {
+  PROVIDERS,
+  createSecretClientResolver,
+  setPublicOAuthClients,
+  withPublicOAuthClients,
+  type FetchLike,
+} from "../src/connectors/oauth.ts";
+import { createEnvSecretSource } from "../src/credentials/secret-source.ts";
 import { testConfig } from "./support/test-config.ts";
+import { browserSessionCookie, browserSessionDeps } from "./support/browser-session.ts";
 
 const SECRET = "oauth-route-test-secret".repeat(3);
 const oauthEnv = {
@@ -27,18 +36,20 @@ function sign(method: string, pathWithQuery: string, body = ""): Record<string, 
   };
 }
 
-function start(fetchImpl: FetchLike): { base: string; built: BuiltApp; close: () => Promise<void> } {
+function start(
+  fetchImpl: FetchLike,
+  opts: { oauthEnv?: NodeJS.ProcessEnv } = {},
+): { base: string; built: Core; close: () => Promise<void> } {
   const built = buildApp(
     testConfig({
       dataDir: mkdtempSync(join(tmpdir(), "oauth-routes-")),
     }),
   );
   const server = createServer(built.app, {
+    ...testCore(built),
+    ...browserSessionDeps,
     signingSecret: SECRET,
-    replayDedupe: built.replayDedupe,
-    connectorTokens: built.connectorTokens,
-    auditLog: built.auditLog,
-    oauthEnv,
+    resolveClient: withPublicOAuthClients(createSecretClientResolver(createEnvSecretSource(opts.oauthEnv ?? oauthEnv))),
     oauthFetch: fetchImpl,
   });
   server.listen(0);
@@ -74,12 +85,12 @@ test("OAuth start, unsigned callback, status, and revoke are principal-bound", a
     assert.equal(consent.searchParams.get("client_id"), "gid");
 
     const callbackPath = `/v1/connectors/oauth/google/callback?code=code-123&state=${encodeURIComponent(state)}`;
-    const callbackRes = await fetch(`${srv.base}${callbackPath}`);
-    assert.equal(callbackRes.status, 200);
+    const callbackRes = await fetch(`${srv.base}${callbackPath}`, { redirect: "manual" });
+    assert.equal(callbackRes.headers.get("location"), "/keychain/google?connector=google&status=connected");
     assert.equal(exchanged, true);
     const replay = await fetch(`${srv.base}${callbackPath}`);
     assert.equal(replay.status, 400);
-    assert.match(((await replay.json()) as { message: string }).message, /already used/);
+    assert.match(((await replay.json()) as { message: string }).message, /already used|invalid OAuth state/);
     assert.equal(await srv.built.connectorTokens.connectorAccessToken("gmail.googleapis.com", "U1"), "at-google");
     assert.equal(await srv.built.connectorTokens.connectorAccessToken("gmail.googleapis.com", "U2"), null);
 
@@ -194,6 +205,138 @@ test("connector token route normalizes expiry seconds before storing", async () 
     const status = await srv.built.connectorTokens.connectorTokenStatus("api.example.test", "U1");
     assert.equal(status.connected, true);
     assert.equal(status.expiresAt, expiresAtMs);
+  } finally {
+    await srv.close();
+  }
+});
+
+const X_ENV = { X_OAUTH_CLIENT_ID: "xid", X_OAUTH_CLIENT_SECRET: "xsecret" } as NodeJS.ProcessEnv;
+const X_STATE_LIMIT = 500;
+
+test("authorize state stays inside the tightest provider limit and still carries the PKCE verifier", async () => {
+  let body = "";
+  const srv = start(
+    async (_url, init) => {
+      body = init.body;
+      return { ok: true, status: 200, json: async () => ({ access_token: "at-x", expires_in: 7200 }) };
+    },
+    { oauthEnv: X_ENV },
+  );
+  try {
+    const redirectUri = "https://acme-portal.fly.dev/v1/connectors/oauth/x/callback";
+    const query = `principalId=${encodeURIComponent("person@acme-corp.com")}&redirectUri=${encodeURIComponent(redirectUri)}&returnTo=${encodeURIComponent("/keychain")}`;
+    const startPath = `/v1/connectors/oauth/x/start?${query}`;
+    const startRes = await fetch(`${srv.base}${startPath}`, { headers: sign("GET", startPath) });
+    assert.equal(startRes.status, 200);
+    const consent = new URL(((await startRes.json()) as { authorizeUrl: string }).authorizeUrl);
+    const state = consent.searchParams.get("state") ?? "";
+    assert.ok(
+      state.length <= X_STATE_LIMIT,
+      `state is ${state.length} chars — X rejects authorize when state exceeds ${X_STATE_LIMIT}`,
+    );
+    assert.ok(consent.searchParams.get("code_challenge"));
+
+    const callbackPath = `/v1/connectors/oauth/x/callback?code=code-x&state=${encodeURIComponent(state)}`;
+    const cb = await fetch(`${srv.base}${callbackPath}`, { redirect: "manual" });
+    assert.equal(cb.status, 302, await cb.text());
+    assert.equal(cb.headers.get("location"), "/keychain?connector=x&status=connected");
+    assert.match(body, /code_verifier=/);
+    assert.equal(await srv.built.connectorTokens.connectorAccessToken("api.x.com", "person@acme-corp.com"), "at-x");
+    const replayed = await fetch(`${srv.base}${callbackPath}`, { redirect: "manual" });
+    assert.equal(replayed.status, 400, "the state is single-use");
+  } finally {
+    await srv.close();
+  }
+});
+
+test("OAuth status lists a linked per-user MCP sign-in under its display name", async (t) => {
+  t.after(() => setPublicOAuthClients([]));
+  const srv = start(async () => {
+    throw new Error("no token exchange expected");
+  });
+  try {
+    await srv.built.mcpServers.put({
+      id: "orders",
+      name: "Orders",
+      url: "https://mcp.orders.example/mcp",
+      auth: "oauth-user",
+      credentialHost: "api.orders.example",
+      clientId: "public-client",
+      oauthAuthorizeUrl: "https://id.orders.example/authorize",
+      oauthTokenUrl: "https://id.orders.example/token",
+      oauthScopes: ["orders:write"],
+      tools: [],
+      readOnly: false,
+      enabled: true,
+      updatedAt: Date.now(),
+      updatedBy: "admin",
+    });
+    await srv.built.mcpToolService.refresh();
+    const statusPath = "/v1/connectors/oauth/status?principalId=U1";
+    const read = async () => {
+      const res = await fetch(`${srv.base}${statusPath}`, { headers: sign("GET", statusPath) });
+      assert.equal(res.status, 200);
+      return (await res.json()) as {
+        providers: Record<string, { connected?: boolean; mcpLabel?: string; available?: boolean }>;
+      };
+    };
+    const unlinked = (await read()).providers.orders;
+    assert.equal(unlinked?.connected, false);
+    assert.equal(unlinked?.available, true);
+
+    await srv.built.connectorTokens.setConnectorToken("api.orders.example", "U1", {
+      accessToken: "orders-token",
+      expiresAt: Date.now() + 3_600_000,
+    });
+    const linked = (await read()).providers.orders;
+    assert.equal(linked?.connected, true);
+    assert.equal(linked?.mcpLabel, "Orders");
+    assert.equal(linked?.available, true);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("a signed-in browser starts OAuth for itself with this server's callback and an on-origin return page", async () => {
+  const srv = start(async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ access_token: "at-browser", refresh_token: "rt-browser", expires_in: 3600 }),
+  }));
+  try {
+    const browserStart = (body: unknown) =>
+      fetch(`${srv.base}/api/connectors/google/start`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie: browserSessionCookie("U1"),
+          origin: browserSessionDeps.portalUrl,
+        },
+        body: JSON.stringify(body),
+      });
+    const callback = `${browserSessionDeps.portalUrl}/v1/connectors/oauth/google/callback`;
+    for (const [returnTo, landed] of [
+      ["/s/chat?layout=single", "/s/chat?layout=single&connector=google&status=connected"],
+      ["https://evil.example/keychain", "/keychain/google?connector=google&status=connected"],
+      ["//evil.example/keychain", "/keychain/google?connector=google&status=connected"],
+      ["/.//evil.example/keychain", "/keychain/google?connector=google&status=connected"],
+      ["/a/..//evil.example", "/keychain/google?connector=google&status=connected"],
+      ["/\\evil.example", "/keychain/google?connector=google&status=connected"],
+    ]) {
+      const started = await browserStart({ returnTo, principalId: "U1" });
+      assert.equal(started.status, 200);
+      const body = (await started.json()) as { principalId: string; authorizeUrl: string };
+      assert.equal(body.principalId, "U1");
+      const consent = new URL(body.authorizeUrl);
+      assert.equal(consent.searchParams.get("redirect_uri"), callback);
+      const state = consent.searchParams.get("state")!;
+      const done = await fetch(
+        `${srv.base}/v1/connectors/oauth/google/callback?code=c&state=${encodeURIComponent(state)}`,
+        { redirect: "manual" },
+      );
+      assert.equal(done.headers.get("location"), landed);
+    }
+    assert.equal((await browserStart({ principalId: "U2" })).status, 403);
   } finally {
     await srv.close();
   }

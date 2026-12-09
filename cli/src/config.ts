@@ -1,10 +1,11 @@
 import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
-import { CliError, die, errMessage } from "./log.ts";
+import { CliError, die, errMessage, warn } from "./log.ts";
 import {
   AUTH_BROKER_ENV_KEYS,
   SERVICE_NAMES,
   VIRTUAL_SERVICE_NAMES,
+  serviceHost,
   isDeclaredService,
   isServiceName,
   pluginNameError,
@@ -15,12 +16,18 @@ import {
 } from "./services.ts";
 import {
   hostingProviderChoices,
+  isSandboxBackendId,
   isTarget,
+  type SandboxBackendId,
   type Target,
   SANDBOX_BACKEND_POLICY,
+  SANDBOX_BACKENDS,
   targetsAllowingSandboxBackend,
 } from "./providers.ts";
+import { githubRepoUrl, isGitBranchName } from "./render-source.ts";
 import { envNum, isEnvVarName, isMissingOrPlaceholder } from "./util.ts";
+
+export const FARGATE_MAX_STOP_TIMEOUT_S = 120;
 
 export const CONFIG_FILENAME = "qm.config.jsonc";
 
@@ -42,10 +49,11 @@ export interface PluginEntry {
   image?: string;
   env?: Record<string, string>;
   secrets?: PluginSecret[];
+  coreAccess?: boolean;
 }
 
 export interface SandboxConfig {
-  backend?: "sprites" | "aws";
+  backend?: SandboxBackendId;
   app?: string;
   image?: string;
   baseImage?: string;
@@ -53,12 +61,11 @@ export interface SandboxConfig {
   secretEnv?: string[];
 }
 
-export interface SecurityScreenConfig {
-  backend: "proxy";
-  provider: string;
-  endpoint: string;
-  rollout: "shadow" | "enforce";
-}
+type SecurityScreenMode = "off" | "observe" | "enforce";
+
+export type SecurityScreenConfig =
+  | { mode: SecurityScreenMode; classifier: "model" }
+  | { mode: SecurityScreenMode; classifier: "proxy"; provider: string; endpoint: string };
 
 export interface AwsServiceConfig {
   ecrRepository: string;
@@ -69,14 +76,29 @@ export interface AwsServiceConfig {
   architecture?: "arm64" | "amd64";
   taskRoleArn?: string;
   executionRoleArn?: string;
+  assumeRoleArns?: string[];
   buildArgs?: Record<string, string>;
   dockerfile?: string;
   targetGroup?: string;
+  publicPaths?: string[];
   logGroup?: string;
   stopTimeout?: number;
 }
 
+export interface RenderConfig {
+  source: { repo: string; branch: string };
+  storage: { plan: string; diskSizeGB: number };
+  workspaceId: string;
+  region: "oregon" | "ohio" | "virginia" | "frankfurt" | "singapore";
+  appRegion?: RenderConfig["region"];
+  corePlan: string;
+  servicePlan: string;
+  postgresPlan: string;
+  postgresDiskSizeGB: number;
+}
+
 export interface AwsConfig {
+  deploymentState?: { table: string; namespace: string };
   accountId: string;
   region: string;
   cluster: string;
@@ -84,7 +106,10 @@ export interface AwsConfig {
   secretsPrefix: string;
   imageLabel: string;
   alb?: string;
+  sharedAlb?: boolean;
+  backgroundWorkControl?: boolean;
   rdsInstance?: string;
+  dbInstanceClass?: string;
   predeployDbSnapshot?: boolean;
   dbRetentionMinDays?: number;
   deployBranch?: string;
@@ -107,7 +132,7 @@ export function awsWorkloadArchitecture(config: QmConfig, workload: string): "ar
       `aws.services.${workload}.architecture is required because ${workload} uses an external prebuilt image`,
     );
   }
-  return service.architecture ?? "arm64";
+  return service.architecture ?? (isServiceName(workload) ? "amd64" : "arm64");
 }
 
 export const MODEL_PROVIDERS = ["anthropic", "openai", "openrouter"] as const;
@@ -117,12 +142,6 @@ export const MODEL_PROVIDER_KEYS: Readonly<Record<ModelProvider, string>> = {
   anthropic: "ANTHROPIC_API_KEY",
   openai: "OPENAI_API_KEY",
   openrouter: "OPENROUTER_API_KEY",
-};
-
-export const MODEL_PROVIDER_HARNESSES: Readonly<Record<ModelProvider, readonly string[]>> = {
-  anthropic: ["pi", "opencode", "claude", "mock"],
-  openai: ["pi", "opencode", "codex", "mock"],
-  openrouter: ["pi", "mock"],
 };
 
 export const isModelProvider = (value: unknown): value is ModelProvider =>
@@ -160,16 +179,18 @@ export interface QmConfig {
   imageFrom?: string;
   deployAppPrefix?: string;
   aws?: AwsConfig;
+  render?: RenderConfig;
 }
 
 export function securityScreenEnv(config: Pick<QmConfig, "securityScreen">): Record<string, string> {
   const screen = config.securityScreen;
-  if (!screen) return {};
+  const base = { SECURITY_SCREEN: screen?.mode ?? "off" };
+  if (screen?.classifier !== "proxy") return base;
   return {
-    SECURITY_SCREEN_BACKEND: screen.backend,
+    ...base,
+    SECURITY_SCREEN_CLASSIFIER: "proxy",
     SECURITY_SCREEN_PROXY_PROVIDER: screen.provider,
     SECURITY_SCREEN_PROXY_ENDPOINT: screen.endpoint,
-    SECURITY_SCREEN_PROXY_ROLLOUT: screen.rollout,
   };
 }
 
@@ -203,21 +224,14 @@ export const dockerBasePort = (config: QmConfig): number => envNum("QM_BASE_PORT
 
 export const isDigestPinned = (ref: string): boolean => /@sha256:[0-9a-f]{64}$/.test(ref);
 
-const SANDBOX_PIN_PENDING = `"sandbox.app" is set but no sandbox layer image is pinned; run \`qm sandbox publish\` to build and record the digest-pinned "sandbox.image" agents boot from`;
+const effectiveSandboxBackend = (config: Pick<QmConfig, "env" | "sandbox">): string | undefined =>
+  config.env.core?.SANDBOX_BACKEND?.trim() || config.sandbox?.backend;
 
-export const sandboxPinPending = (config: QmConfig): boolean =>
-  config.target !== "aws" && Boolean(config.sandbox?.app && !config.sandbox.image);
-
-export function sandboxImagePinErrors(config: QmConfig): Array<{ clause: string; message: string }> {
-  const sb = config.sandbox;
-  if (!sb?.app || !sb.image || isDigestPinned(sb.image)) return [];
-  return [
-    {
-      clause: "config.v1",
-      message: `"sandbox.image" must be pinned by digest (registry/repository@sha256:…) so a machine's image reference decides whether it is stale; got ${sb.image}`,
-    },
-  ];
-}
+export const localSandboxActive = (config: QmConfig): boolean =>
+  config.target === "docker" &&
+  (config.sandbox?.backend === "superserve"
+    ? effectiveSandboxBackend(config) === "local"
+    : config.sandbox?.backend === "local" && effectiveSandboxBackend(config) !== "superserve");
 
 export function sandboxCoreEnv(
   config: QmConfig,
@@ -227,14 +241,18 @@ export function sandboxCoreEnv(
   const missingSecrets: string[] = [];
   const sb = config.sandbox;
   if (!sb) return { env, missingSecrets };
-  if (sb.app) {
-    if (!sb.image) throw new CliError(SANDBOX_PIN_PENDING, { clause: "config.v1" });
-    const violation = sandboxImagePinErrors(config)[0];
-    if (violation) throw new CliError(violation.message, { clause: violation.clause });
-    env.FLY_SANDBOX_APP_NAME = sb.app;
-    env.FLY_BASE_IMAGE = sb.image;
-    const backend = sb.backend ?? (config.target === "fly" ? "sprites" : undefined);
-    if (backend) env.SANDBOX_BACKEND = backend;
+  if (localSandboxActive(config)) {
+    env.SANDBOX_BACKEND = "local";
+    if (sb.image) env.LOCAL_SANDBOX_IMAGE = sb.image;
+    return { env, missingSecrets };
+  }
+  const backend =
+    sb.backend === "superserve" || effectiveSandboxBackend(config) === "superserve"
+      ? effectiveSandboxBackend(config)
+      : sb.backend;
+  if (backend === "agent37" || backend === "superserve" || backend === "e2b") {
+    env.SANDBOX_BACKEND = backend;
+    return { env, missingSecrets };
   }
   for (const [k, v] of Object.entries(sb.env ?? {})) env[`FLY_RESIDENT_ENV_${k}`] = v;
   for (const name of sb.secretEnv ?? []) {
@@ -281,7 +299,7 @@ function stripTrailingCommas(text: string): string {
   return out;
 }
 
-const parseConfigJson = (text: string): unknown => JSON.parse(stripTrailingCommas(stripJsonComments(text)));
+export const parseConfigJson = (text: string): unknown => JSON.parse(stripTrailingCommas(stripJsonComments(text)));
 
 const skipWs = (s: string, i: number): number => {
   while (i < s.length && /\s/.test(s[i]!)) i++;
@@ -343,10 +361,23 @@ function objectProps(s: string, objStart: number): { props: PropSpan[]; openBrac
   }
 }
 
+interface ConfigEdit {
+  start: number;
+  end: number;
+  text: string;
+}
+
+function applyEdits(raw: string, edits: ConfigEdit[]): string {
+  let out = raw;
+  for (const edit of edits.sort((a, b) => b.start - a.start))
+    out = out.slice(0, edit.start) + edit.text + out.slice(edit.end);
+  return out;
+}
+
 function updateConfigStringMap(raw: string, key: string, updates: Record<string, string>): string {
   const stripped = stripJsonComments(raw);
   const root = objectProps(stripped, 0);
-  const edits: Array<{ start: number; end: number; text: string }> = [];
+  const edits: ConfigEdit[] = [];
   const entry = ([k, v]: [string, string]): string => `${JSON.stringify(k)}: ${JSON.stringify(v)}`;
   const property = root.props.find((p) => p.key === key);
   if (property) {
@@ -367,14 +398,8 @@ function updateConfigStringMap(raw: string, key: string, updates: Record<string,
     const text = `${root.props.length ? "," : ""}\n  ${JSON.stringify(key)}: { ${body} }\n`;
     edits.push({ start: root.closeBrace, end: root.closeBrace, text });
   }
-  edits.sort((a, b) => b.start - a.start);
-  let out = raw;
-  for (const e of edits) out = out.slice(0, e.start) + e.text + out.slice(e.end);
-  return out;
+  return applyEdits(raw, edits);
 }
-
-export const updateConfigSandbox = (raw: string, updates: Record<string, string>): string =>
-  updateConfigStringMap(raw, "sandbox", updates);
 
 export const updateConfigImageOverrides = (raw: string, updates: Record<string, string>): string =>
   updateConfigStringMap(raw, "imageOverrides", updates);
@@ -382,7 +407,7 @@ export const updateConfigImageOverrides = (raw: string, updates: Record<string, 
 export function updateConfigCoreEnv(raw: string, updates: Record<string, string>): string {
   const stripped = stripJsonComments(raw);
   const root = objectProps(stripped, 0);
-  const edits: Array<{ start: number; end: number; text: string }> = [];
+  const edits: ConfigEdit[] = [];
   const envProp = root.props.find((p) => p.key === "env");
   if (!envProp) throw new CliError('config has no top-level "env" object');
   const env = objectProps(stripped, envProp.valueStart);
@@ -403,10 +428,7 @@ export function updateConfigCoreEnv(raw: string, updates: Record<string, string>
       text: core.props.length ? ` ${body},` : ` ${body} `,
     });
   }
-  edits.sort((a, b) => b.start - a.start);
-  let out = raw;
-  for (const edit of edits) out = out.slice(0, edit.start) + edit.text + out.slice(edit.end);
-  return out;
+  return applyEdits(raw, edits);
 }
 
 export function loadConfigAt(path: string, overrides?: { target?: Target }): { config: QmConfig; path: string } {
@@ -431,11 +453,31 @@ const isPlainObject = (x: unknown): x is Record<string, unknown> =>
 function validateSecurityScreen(raw: unknown, path: string): SecurityScreenConfig | undefined {
   if (raw === undefined) return undefined;
   if (!isPlainObject(raw)) throw new CliError(`${path}: "securityScreen" must be an object`);
-  const allowed = new Set(["backend", "provider", "endpoint", "rollout"]);
+  if (Object.keys(raw).length === 1 && raw.backend === "off") {
+    warn(`${path}: securityScreen.backend "off" is retired and read as mode "off" — use { "mode": "off" }`);
+    return { mode: "off", classifier: "model" };
+  }
+  const retired = ["backend", "allPostures", "rollout"].filter((key) => key in raw);
+  if (retired.length) {
+    throw new CliError(
+      `${path}: securityScreen.${retired.join(", securityScreen.")} ${retired.length === 1 ? "is" : "are"} retired — use securityScreen.mode ("off", "observe", or "enforce") and securityScreen.classifier ("model" or "proxy")`,
+    );
+  }
+  if (raw.mode !== "off" && raw.mode !== "observe" && raw.mode !== "enforce") {
+    throw new CliError(`${path}: "securityScreen.mode" must be "off", "observe", or "enforce"`);
+  }
+  const classifier = raw.classifier ?? "model";
+  if (classifier === "model") {
+    if (Object.keys(raw).some((key) => key !== "mode" && key !== "classifier")) {
+      throw new CliError(`${path}: securityScreen provider and endpoint require classifier proxy`);
+    }
+    return { mode: raw.mode, classifier };
+  }
+  if (classifier !== "proxy") throw new CliError(`${path}: "securityScreen.classifier" must be "model" or "proxy"`);
+  const allowed = new Set(["mode", "classifier", "provider", "endpoint"]);
   for (const key of Object.keys(raw)) {
     if (!allowed.has(key)) throw new CliError(`${path}: "securityScreen.${key}" is not recognized`);
   }
-  if (raw.backend !== "proxy") throw new CliError(`${path}: "securityScreen.backend" must be "proxy"`);
   if (
     typeof raw.provider !== "string" ||
     raw.provider.length > 63 ||
@@ -465,15 +507,7 @@ function validateSecurityScreen(raw: unknown, path: string): SecurityScreenConfi
       `${path}: "securityScreen.endpoint" must be an HTTPS URL without credentials, a fragment, or a trailing hostname dot`,
     );
   }
-  if (raw.rollout !== "shadow" && raw.rollout !== "enforce") {
-    throw new CliError(`${path}: "securityScreen.rollout" must be "shadow" or "enforce"`);
-  }
-  return {
-    backend: raw.backend,
-    provider: raw.provider,
-    endpoint: raw.endpoint,
-    rollout: raw.rollout,
-  };
+  return { mode: raw.mode, classifier, provider: raw.provider, endpoint: raw.endpoint };
 }
 
 export function readConfigOrgId(path: string): string | undefined {
@@ -512,6 +546,7 @@ const VALID_TOP_LEVEL_KEYS: ReadonlySet<string> = new Set([
   "imageFrom",
   "deployAppPrefix",
   "aws",
+  "render",
 ]);
 
 function validate(raw: unknown, path: string): QmConfig {
@@ -588,11 +623,6 @@ function validate(raw: unknown, path: string): QmConfig {
     if (!services.includes(s)) services.push(s);
   }
   if (!services.includes("core")) throw new CliError(`${path}: "services" must include "core"`);
-  if (services.includes("auth") && !services.includes("portal")) {
-    throw new CliError(
-      `${path}: the "auth" sign-in broker requires "portal" — the portal is the only service that publishes it`,
-    );
-  }
 
   const plugins = validatePlugins(o["plugins"], path);
   const skills = validateStringArray(o["skills"], path, "skills");
@@ -611,9 +641,12 @@ function validate(raw: unknown, path: string): QmConfig {
   });
   const securityScreen = validateSecurityScreen(o["securityScreen"], path);
   const managedSecurityScreenEnv = [
-    "SECURITY_SCREEN_BACKEND",
+    "SECURITY_SCREEN",
+    "SECURITY_SCREEN_CLASSIFIER",
     "SECURITY_SCREEN_PROXY_PROVIDER",
     "SECURITY_SCREEN_PROXY_ENDPOINT",
+    "SECURITY_SCREEN_BACKEND",
+    "SECURITY_SCREEN_ALL_POSTURES",
     "SECURITY_SCREEN_PROXY_ROLLOUT",
   ];
   for (const [service, values] of Object.entries(env)) {
@@ -635,38 +668,37 @@ function validate(raw: unknown, path: string): QmConfig {
       throw new CliError(`${path}: SECURITY_SCREEN_PROXY_TOKEN may be routed only to core`);
     }
   }
-  if (securityScreen && secretEnv.core?.SECURITY_SCREEN_PROXY_TOKEN === undefined) {
-    throw new CliError(`${path}: securityScreen requires secretEnv.core.SECURITY_SCREEN_PROXY_TOKEN`);
+  if (securityScreen?.classifier === "proxy" && secretEnv.core?.SECURITY_SCREEN_PROXY_TOKEN === undefined) {
+    throw new CliError(`${path}: securityScreen classifier proxy requires secretEnv.core.SECURITY_SCREEN_PROXY_TOKEN`);
   }
-  if (!securityScreen && secretEnv.core?.SECURITY_SCREEN_PROXY_TOKEN !== undefined) {
-    throw new CliError(`${path}: secretEnv.core.SECURITY_SCREEN_PROXY_TOKEN requires securityScreen`);
+  if (securityScreen?.classifier !== "proxy" && secretEnv.core?.SECURITY_SCREEN_PROXY_TOKEN !== undefined) {
+    throw new CliError(`${path}: secretEnv.core.SECURITY_SCREEN_PROXY_TOKEN requires securityScreen classifier proxy`);
   }
-  for (const [service, values] of Object.entries(env)) {
-    if (!isServiceName(service)) continue;
-    const portEnv = serviceDef(service).docker.portEnv;
-    if (values?.[portEnv] !== undefined) {
-      throw new CliError(
-        `${path}: "env.${service}.${portEnv}" is managed by the deployment target and cannot be overridden`,
-      );
+  const managedPorts = (service: string): string[] => {
+    const host = serviceHost(service);
+    if (!isServiceName(host)) return [];
+    return [serviceDef(host).docker.portEnv, ...(host === "core" ? ["PUBLIC_PORT"] : [])];
+  };
+  for (const [field, map] of [
+    ["env", env],
+    ["secretEnv", secretEnv],
+  ] as const) {
+    for (const [service, values] of Object.entries(map)) {
+      const managed = managedPorts(service).find((name) => values?.[name] !== undefined);
+      if (managed)
+        throw new CliError(
+          `${path}: "${field}.${service}.${managed}" is managed by the deployment target and cannot be overridden`,
+        );
     }
   }
-  for (const [service, entries] of Object.entries(secretEnv)) {
-    if (!isServiceName(service)) continue;
-    const portEnv = serviceDef(service).docker.portEnv;
-    if (entries?.[portEnv] !== undefined) {
-      throw new CliError(
-        `${path}: "secretEnv.${service}.${portEnv}" is managed by the deployment target and cannot be overridden`,
-      );
-    }
-  }
-  const portalMountsAdmin = services.includes("portal") && services.includes("admin");
-  if (portalMountsAdmin && env.admin?.ADMIN_BASE_PATH !== undefined && env.admin.ADMIN_BASE_PATH !== "/admin") {
-    throw new CliError(`${path}: env.admin.ADMIN_BASE_PATH must be "/admin" when portal and admin are enabled`);
-  }
-  if (portalMountsAdmin && secretEnv.admin?.ADMIN_BASE_PATH !== undefined) {
-    throw new CliError(
-      `${path}: secretEnv.admin.ADMIN_BASE_PATH is managed by the deployment target and cannot be overridden`,
+  for (const service of VIRTUAL_SERVICE_NAMES) {
+    const conflict = Object.entries(env[service] ?? {}).find(
+      ([name, value]) => env.core?.[name] !== undefined && env.core[name] !== value,
     );
+    if (conflict)
+      throw new CliError(
+        `${path}: env.${service}.${conflict[0]} and env.core.${conflict[0]} set different values, but core receives both; keep one`,
+      );
   }
   for (const [i, plugin] of plugins.entries()) {
     if (plugin.env?.PORT !== undefined) {
@@ -680,6 +712,20 @@ function validate(raw: unknown, path: string): QmConfig {
     return v;
   });
   const sandbox = validateSandbox(o["sandbox"], path, target);
+  if (
+    sandbox?.backend === "superserve" &&
+    env.core?.SANDBOX_BACKEND !== undefined &&
+    !env.core.SANDBOX_BACKEND.trim()
+  ) {
+    throw new CliError(
+      `${path}: "env.core.SANDBOX_BACKEND" is blank — name the backend core should run, or remove the key; every target forwards env.core verbatim, so a blank value leaves core with no backend`,
+    );
+  }
+  if (effectiveSandboxBackend({ env, sandbox }) === "superserve" && !env.core?.SUPERSERVE_TEMPLATE?.trim()) {
+    throw new CliError(
+      `${path}: the superserve sandbox backend requires env.core.SUPERSERVE_TEMPLATE (the ready qm-agent-<release> template); core refuses to start without it`,
+    );
+  }
 
   const out: QmConfig = {
     contract,
@@ -743,11 +789,20 @@ function validate(raw: unknown, path: string): QmConfig {
     ];
     out.aws = validateAws(o["aws"], path, runnableServices(services), configuredSecretNames);
   }
+  if (o["render"] !== undefined) out.render = validateRender(o["render"], path);
+  if (target === "render" && !out.render) throw new CliError(`${path}: target "render" requires a "render" block`);
   if (target === "aws" && !out.aws) throw new CliError(`${path}: target "aws" requires an "aws" block`);
   validateModelProvider(out, path);
   validatePortalTrust(out, path);
   if (target === "aws") {
     validateAwsFrontDoor(out, path);
+    if (
+      out.env.core?.BACKGROUND_DEPLOYMENT_ID !== undefined ||
+      out.secretEnv?.core?.BACKGROUND_DEPLOYMENT_ID !== undefined
+    )
+      throw new CliError(
+        `${path}: BACKGROUND_DEPLOYMENT_ID is allocated by aws.backgroundWorkControl and cannot be configured directly`,
+      );
     const externalImages = [
       ...plugins.filter((plugin) => plugin.image).map((plugin) => plugin.name),
       ...Object.keys(imageOverrides).filter((service) => services.includes(service as DeclaredServiceName)),
@@ -775,29 +830,17 @@ function validate(raw: unknown, path: string): QmConfig {
   return out;
 }
 
-function configuredHarness(config: QmConfig): string {
-  return config.env.core?.HARNESS?.trim() || (config.target === "fly" ? "pi" : "mock");
-}
-
-export function mockHarnessWarning(config: QmConfig): string | undefined {
-  if (configuredHarness(config) !== "mock") return undefined;
-  const unset = !config.env.core?.HARNESS?.trim();
-  return `env.core.HARNESS is ${unset ? "unset, which means" : "set to"} "mock": this deployment answers every message with canned text and calls no model provider. Set it to "pi" for a deployment that runs real agent turns.`;
+export function effectiveModelProvider(config: QmConfig): ModelProvider | undefined {
+  const override = config.env.core?.MODEL_PROVIDER?.trim();
+  return isModelProvider(override) ? override : config.modelProvider;
 }
 
 function validateModelProvider(config: QmConfig, path: string): void {
   const override = config.env.core?.MODEL_PROVIDER?.trim();
+  if (override === "") delete config.env.core!.MODEL_PROVIDER;
   if (override !== undefined && override !== "" && !isModelProvider(override)) {
     throw new CliError(
       `${path}: env.core.MODEL_PROVIDER must be one of ${MODEL_PROVIDERS.join(", ")}, or unset to use "modelProvider"`,
-    );
-  }
-  const provider = isModelProvider(override) ? override : config.modelProvider;
-  if (!provider) return;
-  const harness = configuredHarness(config);
-  if (!MODEL_PROVIDER_HARNESSES[provider].includes(harness)) {
-    throw new CliError(
-      `${path}: model provider "${provider}" cannot serve a base model on env.core.HARNESS "${harness}" — that harness runs no ${provider} model, so every agent turn would be refused. Use ${MODEL_PROVIDER_HARNESSES[provider].join(", ")}, or pick a provider that harness can bill.`,
     );
   }
 }
@@ -814,21 +857,21 @@ const validEmailDomain = (value: string): boolean => {
 const DERIVED_AUTH_ENV_KEYS = ["AUTH_ISSUER", "AUTH_CLIENT_ID", "AUTH_REDIRECT_URI"] as const;
 
 function validateBrokerTrust(config: QmConfig, path: string, secrets?: ReadonlyMap<string, string>): void {
-  const portalEnv = config.env.portal ?? {};
+  const coreEnv = config.env.core ?? {};
   const authEnv = config.env.auth ?? {};
-  const overriddenPortal = AUTH_BROKER_ENV_KEYS.find((key) => portalEnv[key] !== undefined);
-  if (overriddenPortal) {
+  const overriddenCore = AUTH_BROKER_ENV_KEYS.find((key) => coreEnv[key] !== undefined);
+  if (overriddenCore) {
     throw new CliError(
-      `${path}: env.portal.${overriddenPortal} is derived from the built-in auth broker — remove it, or drop "auth" from "services" to use an external identity provider`,
+      `${path}: env.core.${overriddenCore} is derived from the built-in auth broker — remove it, or drop "auth" from "services" to use an external identity provider`,
     );
   }
   const overriddenAuth = DERIVED_AUTH_ENV_KEYS.find((key) => authEnv[key] !== undefined);
   if (overriddenAuth) {
     throw new CliError(`${path}: env.auth.${overriddenAuth} is derived from publicUrl and cannot be set`);
   }
-  if (portalEnv.PORTAL_EXPECTED_TEAM_ID !== undefined) {
+  if (coreEnv.PORTAL_EXPECTED_TEAM_ID !== undefined) {
     throw new CliError(
-      `${path}: env.portal.PORTAL_EXPECTED_TEAM_ID belongs to Slack sign-in and has no meaning with the built-in auth broker`,
+      `${path}: env.core.PORTAL_EXPECTED_TEAM_ID belongs to Slack sign-in and has no meaning with the built-in auth broker`,
     );
   }
   const transport = authEnv.AUTH_EMAIL_TRANSPORT?.trim();
@@ -871,27 +914,26 @@ function isSlackIssuer(issuer: string): boolean {
 }
 
 export function validatePortalTrust(config: QmConfig, path = "config", secrets?: ReadonlyMap<string, string>): void {
-  if (!config.services.includes("portal")) return;
   if (config.services.includes("auth")) return validateBrokerTrust(config, path, secrets);
-  const env = config.env.portal ?? {};
+  const env = config.env.core ?? {};
   const issuer = env.OIDC_ISSUER?.trim() || "https://slack.com";
   const jwksUri = env.OIDC_JWKS_URI?.trim();
   if (!isSlackIssuer(issuer) && isMissingOrPlaceholder(jwksUri)) {
-    throw new CliError(`${path}: portal requires env.portal.OIDC_JWKS_URI when using a non-Slack OIDC issuer`);
+    throw new CliError(`${path}: sign-in requires env.core.OIDC_JWKS_URI when using a non-Slack OIDC issuer`);
   }
   if (jwksUri !== undefined) {
     try {
       if (new URL(jwksUri).protocol !== "https:") throw new Error("protocol");
     } catch {
-      throw new CliError(`${path}: env.portal.OIDC_JWKS_URI must be a non-placeholder HTTPS URL`);
+      throw new CliError(`${path}: env.core.OIDC_JWKS_URI must be a non-placeholder HTTPS URL`);
     }
   }
   if (env.OIDC_CLIENT_ID !== undefined && isMissingOrPlaceholder(env.OIDC_CLIENT_ID)) {
-    throw new CliError(`${path}: env.portal.OIDC_CLIENT_ID may not be a placeholder when configured`);
+    throw new CliError(`${path}: env.core.OIDC_CLIENT_ID may not be a placeholder when configured`);
   }
   if (secrets && isMissingOrPlaceholder(env.OIDC_CLIENT_ID ?? secrets.get("OIDC_CLIENT_ID"))) {
     throw new CliError(
-      `${path}: portal requires a non-placeholder OIDC_CLIENT_ID in env.portal or the target secret store`,
+      `${path}: sign-in requires a non-placeholder OIDC_CLIENT_ID in env.core or the target secret store`,
     );
   }
   const domain = env.OIDC_ALLOWED_EMAIL_DOMAIN?.trim();
@@ -902,20 +944,20 @@ export function validatePortalTrust(config: QmConfig, path = "config", secrets?:
   const configuredTeam = env.PORTAL_EXPECTED_TEAM_ID?.trim();
   if (domain !== undefined && (isMissingOrPlaceholder(domain) || !validEmailDomain(domain))) {
     throw new CliError(
-      `${path}: env.portal.OIDC_ALLOWED_EMAIL_DOMAIN must be a valid, non-placeholder email domain when set`,
+      `${path}: env.core.OIDC_ALLOWED_EMAIL_DOMAIN must be a valid, non-placeholder email domain when set`,
     );
   }
   if (allowedEmails.some((email) => isMissingOrPlaceholder(email) || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email))) {
-    throw new CliError(`${path}: env.portal.OIDC_ALLOWED_EMAILS must contain valid, non-placeholder email addresses`);
+    throw new CliError(`${path}: env.core.OIDC_ALLOWED_EMAILS must contain valid, non-placeholder email addresses`);
   }
   if ((domain || allowedEmails.length) && (env.OIDC_PRINCIPAL_CLAIM ?? "email") !== "email") {
     throw new CliError(
-      `${path}: portal requires env.portal.OIDC_PRINCIPAL_CLAIM=email when using an email trust boundary`,
+      `${path}: sign-in requires env.core.OIDC_PRINCIPAL_CLAIM=email when using an email trust boundary`,
     );
   }
   if (env.PORTAL_EXPECTED_TEAM_ID !== undefined && isMissingOrPlaceholder(configuredTeam)) {
     throw new CliError(
-      `${path}: env.portal.PORTAL_EXPECTED_TEAM_ID is optional, but may not be a placeholder when configured`,
+      `${path}: env.core.PORTAL_EXPECTED_TEAM_ID is optional, but may not be a placeholder when configured`,
     );
   }
   if (
@@ -925,14 +967,19 @@ export function validatePortalTrust(config: QmConfig, path = "config", secrets?:
     isMissingOrPlaceholder(configuredTeam ?? secrets.get("PORTAL_EXPECTED_TEAM_ID"))
   ) {
     throw new CliError(
-      `${path}: portal requires OIDC_ALLOWED_EMAILS, OIDC_ALLOWED_EMAIL_DOMAIN, or a non-placeholder PORTAL_EXPECTED_TEAM_ID in env.portal or the target secret store`,
+      `${path}: sign-in requires OIDC_ALLOWED_EMAILS, OIDC_ALLOWED_EMAIL_DOMAIN, or a non-placeholder PORTAL_EXPECTED_TEAM_ID in env.core or the target secret store`,
     );
   }
 }
 
+export function requiresAwsMicrovmImage(config: QmConfig): boolean {
+  if (config.target !== "aws") return false;
+  const core = config.env.core;
+  if ((core?.DEPLOY_PROVIDER?.trim() || "aws") === "aws") return true;
+  return (core?.SANDBOX_BACKEND?.trim() || config.sandbox?.backend || "aws") === "aws";
+}
+
 function validateAwsFrontDoor(config: QmConfig, path: string): void {
-  const hasPortal = config.services.includes("portal");
-  const hasWebUi = config.services.includes("web-ui");
   const publicUrl = new URL(config.publicUrl);
   const protocol = publicUrl.protocol;
   if (publicUrl.pathname !== "/" || publicUrl.search || publicUrl.hash || publicUrl.username || publicUrl.password) {
@@ -942,29 +989,17 @@ function validateAwsFrontDoor(config: QmConfig, path: string): void {
     throw new CliError(`${path}: AWS apiUrl must use the same protocol as publicUrl`);
   }
   const deployImage = config.env.core?.AWS_DEPLOY_IMAGE?.trim();
-  if (isMissingOrPlaceholder(deployImage) || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(deployImage!)) {
+  if (
+    (requiresAwsMicrovmImage(config) || Boolean(deployImage)) &&
+    (isMissingOrPlaceholder(deployImage) || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(deployImage!))
+  ) {
     throw new CliError(
       `${path}: AWS requires env.core.AWS_DEPLOY_IMAGE to name a non-placeholder, stack-owned Lambda MicroVM image`,
     );
   }
-  if (hasWebUi && !hasPortal) {
+  if (protocol !== "https:") {
     throw new CliError(
-      `${path}: AWS web-ui requires the authenticated portal; a portal-free ALB must never expose the Web UI`,
-    );
-  }
-  if (config.services.includes("admin") && !hasPortal) {
-    throw new CliError(`${path}: AWS admin requires the authenticated portal`);
-  }
-  if (hasPortal && !hasWebUi) {
-    throw new CliError(`${path}: AWS portal requires web-ui`);
-  }
-  if (hasPortal && protocol !== "https:") {
-    throw new CliError(`${path}: AWS portal requires an HTTPS publicUrl and ACM certificate`);
-  }
-  const harness = config.env.core?.HARNESS?.trim() || "mock";
-  if (protocol !== "https:" && harness !== "mock") {
-    throw new CliError(
-      `${path}: AWS HARNESS=${harness} requires an HTTPS publicUrl so sandbox capabilities never cross the Internet in cleartext`,
+      `${path}: AWS requires an HTTPS publicUrl so sandbox capabilities never cross the Internet in cleartext`,
     );
   }
 }
@@ -991,6 +1026,20 @@ function validatePlugins(raw: unknown, path: string): PluginEntry[] {
     }
     if (e["env"] !== undefined) entry.env = validateStringMap(e["env"], path, `plugins[${i}].env`);
     if (e["secrets"] !== undefined) entry.secrets = validatePluginSecrets(e["secrets"], path, i);
+    if (e["coreAccess"] !== undefined) {
+      if (typeof e["coreAccess"] !== "boolean") {
+        throw new CliError(`${path}: plugins[${i}].coreAccess must be a boolean`);
+      }
+      entry.coreAccess = e["coreAccess"];
+    }
+    if (entry.coreAccess === false) {
+      const forbidden = ["CORE_API_URL", "CORE_SIGNING_SECRET"].filter(
+        (name) => entry.env?.[name] !== undefined || entry.secrets?.some((secret) => secret.name === name),
+      );
+      if (forbidden.length) {
+        throw new CliError(`${path}: plugins[${i}] cannot declare ${forbidden.join(", ")} when coreAccess is false`);
+      }
+    }
     return entry;
   });
 }
@@ -1066,6 +1115,22 @@ function validateAws(
       `${path}: "aws.imageLabel" must be a valid OCI/ECR tag (1-128 letters, digits, underscores, periods, or hyphens; the first character cannot be a period or hyphen)`,
     );
   }
+  let deploymentState: AwsConfig["deploymentState"];
+  if (raw["deploymentState"] !== undefined) {
+    const state = raw["deploymentState"];
+    if (
+      !isPlainObject(state) ||
+      typeof state.table !== "string" ||
+      !/^[A-Za-z0-9_.-]{3,255}$/.test(state.table) ||
+      typeof state.namespace !== "string" ||
+      !/^[a-z0-9][a-z0-9-]{0,62}$/.test(state.namespace)
+    ) {
+      throw new CliError(
+        `${path}: "aws.deploymentState" requires a valid DynamoDB table name and a lowercase company namespace`,
+      );
+    }
+    deploymentState = { table: state.table, namespace: state.namespace };
+  }
   let alb: string | undefined;
   if (raw["alb"] !== undefined) {
     alb = requiredString(raw["alb"], "alb");
@@ -1074,6 +1139,15 @@ function validateAws(
         `${path}: "aws.alb" must be a valid load balancer name (at most 32 letters, digits, and interior hyphens, not starting with "internal-")`,
       );
     }
+  }
+  if (raw["backgroundWorkControl"] !== undefined && typeof raw["backgroundWorkControl"] !== "boolean") {
+    throw new CliError(`${path}: "aws.backgroundWorkControl" must be a boolean`);
+  }
+  if (raw["sharedAlb"] !== undefined && typeof raw["sharedAlb"] !== "boolean") {
+    throw new CliError(`${path}: "aws.sharedAlb" must be a boolean`);
+  }
+  if (raw["sharedAlb"] === true && !alb) {
+    throw new CliError(`${path}: "aws.sharedAlb" requires "aws.alb"`);
   }
   let rdsInstance: string | undefined;
   if (raw["rdsInstance"] !== undefined) {
@@ -1085,10 +1159,17 @@ function validateAws(
     }
   }
   let predeployDbSnapshot: boolean | undefined;
+  let dbInstanceClass: string | undefined;
+  if (raw["dbInstanceClass"] !== undefined) {
+    dbInstanceClass = requiredString(raw["dbInstanceClass"], "dbInstanceClass");
+    if (!/^db\.[a-z0-9]+\.[a-z0-9]+$/.test(dbInstanceClass)) {
+      throw new CliError(`${path}: "aws.dbInstanceClass" must be a valid RDS DB instance class such as db.t4g.small`);
+    }
+  }
   if (raw["predeployDbSnapshot"] !== undefined) {
     if (typeof raw["predeployDbSnapshot"] !== "boolean") {
       throw new CliError(
-        `${path}: "aws.predeployDbSnapshot" must be a boolean (false skips the pre-deploy RDS snapshot)`,
+        `${path}: "aws.predeployDbSnapshot" must be a boolean (false skips the pre-deploy RDS restore-point check)`,
       );
     }
     predeployDbSnapshot = raw["predeployDbSnapshot"];
@@ -1220,6 +1301,49 @@ function validateAws(
     for (const role of ["taskRoleArn", "executionRoleArn"] as const) {
       if (value[role] !== undefined) service[role] = roleArn(value[role], `services.${name}.${role}`);
     }
+    if (value["publicPaths"] !== undefined) {
+      const paths = validateStringArray(value["publicPaths"], path, `aws.services.${name}.publicPaths`);
+      if (
+        isServiceName(name) ||
+        ["v1", "d", "key", "models", "slack", "api", "assets", "oauth", "healthz", "readyz", "metrics"].includes(
+          name,
+        ) ||
+        paths.length === 0 ||
+        paths.length > 5 ||
+        new Set(paths).size !== paths.length
+      ) {
+        throw new CliError(`${path}: aws.services.${name}.publicPaths requires 1–5 unique plugin path prefixes`);
+      }
+      for (const prefix of paths) {
+        if (
+          prefix.length > 128 ||
+          !prefix.startsWith(`/${name}/`) ||
+          !/^\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*\/\*$/.test(prefix)
+        ) {
+          throw new CliError(`${path}: aws.services.${name}.publicPaths must use /${name}/ paths ending in /*`);
+        }
+      }
+      service.publicPaths = paths;
+    }
+    if (value["assumeRoleArns"] !== undefined) {
+      const arns = validateStringArray(value["assumeRoleArns"], path, `aws.services.${name}.assumeRoleArns`);
+      if (arns.length === 0) {
+        throw new CliError(`${path}: "aws.services.${name}.assumeRoleArns" must contain at least one IAM role ARN`);
+      }
+      for (const arn of arns) {
+        if (!/^arn:aws:iam::[0-9]{12}:role\/[A-Za-z0-9_+=,.@/-]{1,512}$/.test(arn)) {
+          throw new CliError(
+            `${path}: "aws.services.${name}.assumeRoleArns" must contain commercial AWS IAM role ARNs`,
+          );
+        }
+      }
+      service.assumeRoleArns = [...new Set(arns)];
+      if (!service.taskRoleArn && `${cluster}-${name}-task`.length > 64) {
+        throw new CliError(
+          `${path}: "aws.services.${name}.assumeRoleArns" requires an explicit taskRoleArn because the derived IAM role name exceeds 64 characters`,
+        );
+      }
+    }
     if (value["architecture"] !== undefined) {
       if (value["architecture"] !== "arm64" && value["architecture"] !== "amd64") {
         throw new CliError(`${path}: "aws.services.${name}.architecture" must be "arm64" or "amd64"`);
@@ -1260,9 +1384,14 @@ function validateAws(
     }
     if (value["stopTimeout"] !== undefined) {
       const stopTimeout = value["stopTimeout"];
-      if (typeof stopTimeout !== "number" || !Number.isInteger(stopTimeout) || stopTimeout < 2 || stopTimeout > 120) {
+      if (
+        typeof stopTimeout !== "number" ||
+        !Number.isInteger(stopTimeout) ||
+        stopTimeout < 2 ||
+        stopTimeout > FARGATE_MAX_STOP_TIMEOUT_S
+      ) {
         throw new CliError(
-          `${path}: "aws.services.${name}.stopTimeout" must be an integer between 2 and 120 seconds (the Fargate limit)`,
+          `${path}: "aws.services.${name}.stopTimeout" must be an integer between 2 and ${FARGATE_MAX_STOP_TIMEOUT_S} seconds (the Fargate limit)`,
         );
       }
       service.stopTimeout = stopTimeout;
@@ -1279,6 +1408,27 @@ function validateAws(
       service.dockerfile = dockerfile;
     }
     services[name] = service;
+  }
+  const effectiveTaskRoleArn = (name: string, service: AwsServiceConfig): string => {
+    if (service.taskRoleArn) return service.taskRoleArn;
+    if (name === "core") return `arn:aws:iam::${accountId}:role/${cluster}-core-task`;
+    const roleName = service.assumeRoleArns ? `${cluster}-${name}-task` : `${cluster}-task`;
+    return `arn:aws:iam::${accountId}:role/${roleName}`;
+  };
+  const taskRoleOwners = new Map<string, string[]>();
+  for (const [name, service] of Object.entries(services)) {
+    const role = effectiveTaskRoleArn(name, service);
+    taskRoleOwners.set(role, [...(taskRoleOwners.get(role) ?? []), name]);
+  }
+  for (const [name, service] of Object.entries(services)) {
+    if (!service.assumeRoleArns) continue;
+    const role = effectiveTaskRoleArn(name, service);
+    const owners = taskRoleOwners.get(role)!;
+    if (owners.length > 1) {
+      throw new CliError(
+        `${path}: "aws.services.${name}.taskRoleArn" must be unique because assumeRoleArns grants workload-scoped permissions; ${role} is also used by ${owners.filter((owner) => owner !== name).join(", ")}`,
+      );
+    }
   }
   for (const name of enabledServices) {
     if (!services[name]) throw new CliError(`${path}: "aws.services.${name}" is required because ${name} is enabled`);
@@ -1303,14 +1453,129 @@ function validateAws(
     networking: netOut,
     services,
   };
+  if (deploymentState) out.deploymentState = deploymentState;
   if (alb) out.alb = alb;
+  if (raw["sharedAlb"] !== undefined) out.sharedAlb = raw["sharedAlb"] as boolean;
+  if (raw["backgroundWorkControl"] !== undefined) out.backgroundWorkControl = raw["backgroundWorkControl"] as boolean;
+  if (out.backgroundWorkControl && (services.core?.ecsService.length ?? 0) > 219)
+    throw new CliError(
+      `${path}: controlled core service names must leave room for a unique deployment identity (maximum 219 characters)`,
+    );
   if (rdsInstance) out.rdsInstance = rdsInstance;
+  if (dbInstanceClass) out.dbInstanceClass = dbInstanceClass;
   if (predeployDbSnapshot !== undefined) out.predeployDbSnapshot = predeployDbSnapshot;
   if (dbRetentionMinDays !== undefined) out.dbRetentionMinDays = dbRetentionMinDays;
   if (deployBranch) out.deployBranch = deployBranch;
   if (deployEnvironment) out.deployEnvironment = deployEnvironment;
   if (objectStoreBucket) out.objectStoreBucket = objectStoreBucket;
   return out;
+}
+
+export function renderSource(raw: unknown, path: string): NonNullable<RenderConfig["source"]> {
+  if (!isPlainObject(raw) || Object.keys(raw).some((key) => !["repo", "branch"].includes(key)))
+    throw new CliError(`${path}: render.source must contain repo and branch`);
+  const repo = typeof raw.repo === "string" ? githubRepoUrl(raw.repo) : undefined;
+  if (!repo)
+    throw new CliError(`${path}: render.source.repo must be an HTTPS GitHub repository URL without credentials`);
+  const branch = typeof raw.branch === "string" ? raw.branch.trim() : "";
+  if (!isGitBranchName(branch)) throw new CliError(`${path}: render.source.branch must be a Git branch name`);
+  return { repo, branch };
+}
+
+const retiredRenderPlans: Record<string, string> = {
+  starter: "0.5c-512mb",
+  standard: "1c-2g",
+  pro: "2c-4g",
+  pro_plus: "4c-8g",
+  pro_max: "4c-16g",
+  pro_ultra: "8c-32g",
+};
+
+export function renderPlanId(plan: string): string {
+  return retiredRenderPlans[plan] ?? plan;
+}
+
+function validateRender(raw: unknown, path: string): RenderConfig {
+  if (!isPlainObject(raw)) throw new CliError(`${path}: "render" must be an object`);
+  const allowed = new Set([
+    "workspaceId",
+    "region",
+    "appRegion",
+    "corePlan",
+    "servicePlan",
+    "postgresPlan",
+    "postgresDiskSizeGB",
+    "storage",
+    "source",
+  ]);
+  for (const key of Object.keys(raw)) {
+    if (!allowed.has(key)) throw new CliError(`${path}: unknown render.${key}`);
+  }
+  const storageRaw = raw.storage ?? {};
+  if (!isPlainObject(storageRaw)) throw new CliError(`${path}: render.storage must be an object`);
+  for (const key of Object.keys(storageRaw)) {
+    if (!["plan", "diskSizeGB"].includes(key)) throw new CliError(`${path}: unknown render.storage.${key}`);
+  }
+  const plan = (key: string, value: unknown, compute = true): string => {
+    if (compute && typeof value === "string" && retiredRenderPlans[value])
+      throw new CliError(
+        `${path}: render.${key} ${value} is a retired Render plan name; use ${retiredRenderPlans[value]}`,
+      );
+    if (typeof value !== "string" || !/^[a-z0-9][a-z0-9._-]*$/.test(value) || value === "free")
+      throw new CliError(`${path}: render.${key} must name a paid Render plan`);
+    return value;
+  };
+  const storagePlan = plan("storage.plan", storageRaw.plan ?? "0.5c-512mb");
+  const diskSizeGB = storageRaw.diskSizeGB ?? 10;
+  if (typeof diskSizeGB !== "number" || !Number.isInteger(diskSizeGB) || diskSizeGB < 1)
+    throw new CliError(`${path}: render.storage.diskSizeGB must be a positive integer`);
+  const storage: RenderConfig["storage"] = { plan: storagePlan, diskSizeGB };
+  const workspaceId = raw.workspaceId;
+  if (typeof workspaceId !== "string" || !/^(tea|usr)-[a-z0-9]+$/.test(workspaceId)) {
+    throw new CliError(`${path}: render.workspaceId must be a Render workspace ID (tea-... or usr-...)`);
+  }
+  const region = raw.region ?? "oregon";
+  const regions = ["oregon", "ohio", "virginia", "frankfurt", "singapore"];
+  if (typeof region !== "string" || !regions.includes(region)) {
+    throw new CliError(`${path}: render.region must be a Render region`);
+  }
+  const appRegion = raw.appRegion;
+  if (appRegion !== undefined && (typeof appRegion !== "string" || !regions.includes(appRegion)))
+    throw new CliError(`${path}: render.appRegion must be a Render region`);
+  const postgresDiskSizeGB = raw.postgresDiskSizeGB ?? 10;
+  if (typeof postgresDiskSizeGB !== "number" || !Number.isInteger(postgresDiskSizeGB) || postgresDiskSizeGB < 1) {
+    throw new CliError(`${path}: render.postgresDiskSizeGB must be a positive integer`);
+  }
+  if (postgresDiskSizeGB !== 1 && postgresDiskSizeGB % 5 !== 0) {
+    throw new CliError(`${path}: render.postgresDiskSizeGB must be 1 or a multiple of 5`);
+  }
+  return {
+    source: renderSource(raw.source, path),
+    storage,
+    workspaceId,
+    region: region as RenderConfig["region"],
+    ...(appRegion === undefined ? {} : { appRegion: appRegion as RenderConfig["region"] }),
+    corePlan: plan("corePlan", raw.corePlan ?? "2c-4g"),
+    servicePlan: plan("servicePlan", raw.servicePlan ?? "0.5c-512mb"),
+    postgresPlan: plan("postgresPlan", raw.postgresPlan ?? "0.5c-1g", false),
+    postgresDiskSizeGB,
+  };
+}
+
+export function updateConfigUrls(raw: string, updates: { publicUrl: string; apiUrl: string }): string {
+  const root = objectProps(stripJsonComments(raw), 0);
+  const edits: ConfigEdit[] = [];
+  for (const [key, value] of Object.entries(updates)) {
+    const property = root.props.find((entry) => entry.key === key);
+    if (property) edits.push({ start: property.valueStart, end: property.valueEnd, text: JSON.stringify(value) });
+    else
+      edits.push({
+        start: root.openBrace + 1,
+        end: root.openBrace + 1,
+        text: `\n  ${JSON.stringify(key)}: ${JSON.stringify(value)},`,
+      });
+  }
+  return applyEdits(raw, edits);
 }
 
 function validateSandbox(raw: unknown, path: string, target: Target): SandboxConfig | undefined {
@@ -1324,12 +1589,11 @@ function validateSandbox(raw: unknown, path: string, target: Target): SandboxCon
       throw new CliError(`${path}: ${field} ${JSON.stringify(name)} is not a valid env var name`);
     }
   };
-  const out: SandboxConfig = {};
+  const out: SandboxConfig = target === "render" ? { backend: "render" } : {};
   if (o["backend"] !== undefined) {
-    if (o["backend"] !== "sprites" && o["backend"] !== "aws") {
-      throw new CliError(
-        `${path}: "sandbox.backend" must be "sprites" (Fly Sprites, booting the operator-published layer image from the Fly app in "sandbox.app") or "aws" (Lambda MicroVM sandboxes)`,
-      );
+    if (!isSandboxBackendId(o["backend"])) {
+      const choices = Object.entries(SANDBOX_BACKENDS).map(([id, label]) => (label ? `"${id}" (${label})` : `"${id}"`));
+      throw new CliError(`${path}: "sandbox.backend" must be ${choices.slice(0, -1).join(", ")}, or ${choices.at(-1)}`);
     }
     out.backend = o["backend"];
   }
@@ -1340,10 +1604,16 @@ function validateSandbox(raw: unknown, path: string, target: Target): SandboxCon
     out.app = o["app"];
   }
   if (o["image"] !== undefined) {
-    if (typeof o["image"] !== "string" || !o["image"].trim()) {
-      throw new CliError(`${path}: "sandbox.image" must be a non-empty string (a pullable rootfs image ref)`);
+    if (o["backend"] === "local") {
+      if (typeof o["image"] !== "string" || !o["image"].trim()) {
+        throw new CliError(`${path}: "sandbox.image" must be a non-empty runnable image ref for the local backend`);
+      }
+      out.image = o["image"];
+    } else {
+      warn(
+        `${path}: "sandbox.image" is retired and ignored — sandboxes boot the platform's stock image; remove the key`,
+      );
     }
-    out.image = o["image"];
   }
   if (o["baseImage"] !== undefined) {
     if (typeof o["baseImage"] !== "string" || !o["baseImage"].trim()) {
@@ -1370,25 +1640,36 @@ function validateSandbox(raw: unknown, path: string, target: Target): SandboxCon
     const label = out.backend === "aws" ? " (Lambda MicroVM sandboxes)" : "";
     throw new CliError(`${path}: "sandbox.backend": ${JSON.stringify(out.backend)}${label} requires target ${targets}`);
   }
+  if (out.backend === "local") {
+    const stray = (["app", "baseImage", "env", "secretEnv"] as const).filter((key) => out[key] !== undefined);
+    if (stray.length) {
+      throw new CliError(
+        `${path}: "sandbox.backend": "local" ignores ${stray.map((key) => `"sandbox.${key}"`).join(", ")} — remove them; use "sandbox.image" for the runnable local sandbox image`,
+      );
+    }
+  }
   if (out.backend === "aws") {
     const stray = (["app", "image", "baseImage", "env", "secretEnv"] as const).filter((key) => out[key] !== undefined);
     if (stray.length) {
       throw new CliError(
-        `${path}: "sandbox.backend": "aws" runs Lambda MicroVM sandboxes, which ignore ${stray.map((key) => `"sandbox.${key}"`).join(", ")} (Fly layer-image settings) — remove them or set "sandbox.backend": "sprites"`,
+        `${path}: "sandbox.backend": "aws" runs Lambda MicroVM sandboxes, which ignore ${stray.map((key) => `"sandbox.${key}"`).join(", ")} (Fly sandbox settings) — remove them or set "sandbox.backend": "sprites"`,
       );
     }
   }
-  if (out.image && !out.app) {
-    throw new CliError(`${path}: "sandbox.image" requires "sandbox.app" (the app the microVMs run in)`);
+  if (out.backend === "agent37" || out.backend === "superserve" || out.backend === "e2b") {
+    const stray = (["app", "image", "baseImage", "env", "secretEnv"] as const).filter((key) => out[key] !== undefined);
+    if (stray.length) {
+      throw new CliError(
+        `${path}: "sandbox.backend": "${out.backend}" ignores ${stray.map((key) => `"sandbox.${key}"`).join(", ")} — remove them`,
+      );
+    }
   }
-  if (out.backend === "sprites" && !out.app) {
-    throw new CliError(
-      `${path}: "sandbox.backend": ${JSON.stringify(out.backend)} requires "sandbox.app" (the Fly app agents execute in)`,
-    );
+  if (out.image && !out.app && out.backend !== "local") {
+    throw new CliError(`${path}: "sandbox.image" requires "sandbox.app" unless "sandbox.backend" is "local"`);
   }
   if (SANDBOX_BACKEND_POLICY[target].requireExplicit && out.backend === undefined) {
     throw new CliError(
-      `${path}: target ${JSON.stringify(target)} requires an explicit "sandbox.backend" — "sprites" boots the operator-published layer image in "sandbox.app"; "aws" runs Lambda MicroVM sandboxes (or omit the whole "sandbox" block for the MicroVM default)`,
+      `${path}: target ${JSON.stringify(target)} requires an explicit "sandbox.backend" — "sprites" runs Fly Sprites; "aws" runs Lambda MicroVM sandboxes (or omit the whole "sandbox" block for the MicroVM default)`,
     );
   }
   return out;

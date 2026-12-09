@@ -1,16 +1,23 @@
+import { reportHandledError } from "./browser-errors";
+import { isSharedChatScope } from "../../chassis/src/shared-chat-scope";
+import { previewFile } from "./file-open.ts";
+import {
+  memberRowTpl,
+  peopleResults,
+  searchInternalPeople,
+  sharedScopeGlyph,
+  type DirectoryMatch,
+} from "./people-results";
 import { html, nothing, render, type TemplateResult } from "lit";
 import {
   ArrowLeft,
   Boxes,
-  Check,
-  ChevronDown,
   Folder,
   FolderPlus,
   Hash,
-  ListFilter,
   Lock,
+  MessageSquare,
   Plus,
-  RefreshCw,
   Search,
   User,
   UserPlus,
@@ -20,26 +27,37 @@ import {
 } from "lucide";
 import {
   api,
-  isContinuable,
+  isSharedScopeId,
   sharedContextLabel,
-  withBase,
   type CoreContext,
   type CoreProject,
   type CoreSession,
+  fetchScopePins,
+  fileContentUrl,
+  setScopePin,
+  type ProjectIcon,
 } from "./core-bridge";
+import { pinToggleButton } from "./app-pins";
 import { UI_BASE } from "./deep-link";
-import { errMessage } from "../../chassis/src/errors";
-import { actionSnippet, closeFormMenus, fieldSelect, formatBytes, icon, initials, relTime, toggleFormMenu } from "./ui";
-import { appState, replacePanePreservingFocus, switchView, syncUrlFromState } from "./shell";
-import { mainConversation } from "./conversations";
-import { groupDmTitle, openSession, refreshSessions, sessionsState, slackLogo, surfaceOf } from "./sessions";
-import { activityOf } from "./session-list";
+import { errMessage, swallowAs } from "../../chassis/src/errors";
+import { actionSnippet, fieldSelect, formatBytes, menuSelect, relTime } from "./ui";
+import { chatSurfaceMark } from "./surface-mark";
+import { icon } from "./icons";
+import { appState, renderSidebarTop, replacePanePreservingFocus, switchView, syncUrlFromState } from "./shell";
+import { startNewChat } from "./sessions";
+import { groupDmTitle, loadScopeSessions, openSession, refreshSessions, renderList, sessionsState } from "./sessions";
+import { activityOf, sidebarSessions, surfaceOf } from "./session-list";
+import type { WebhookView } from "./webhooks";
 import type { CronView } from "./crons";
 import { cronRunSummary, cronRunSummaryTitle, cronScheduleSummary } from "./cron-format";
 import { restoreDialogFocus } from "./dialog-focus";
 import { ambientPolicySection, loadAmbientPolicy, resetAmbientPolicy } from "./ambient-policy";
 import { contextModelSection, loadContextModel, resetContextModel } from "./context-model";
 import { channelHeaderSection, loadChannelHeader, resetChannelHeader } from "./channel-header";
+import { tip } from "./tooltip";
+import { scopeName } from "./scope-labels";
+import { groupAvatarStackTpl } from "./group-avatars";
+import { onCustomEmojiLoaded, openProjectIconPicker, projectIconTpl } from "./project-icon";
 
 interface ScopeFile {
   id: string;
@@ -49,7 +67,7 @@ interface ScopeFile {
   createdAt: number;
   openable: boolean;
 }
-interface ScopeDeployment {
+interface ScopeApp {
   id: string;
   name: string;
   status: string;
@@ -64,16 +82,11 @@ interface ScopeSkill {
 }
 interface ScopeResourcesView {
   files: ScopeFile[];
+  webhooks: WebhookView[];
   crons: CronView[];
-  deployments: ScopeDeployment[];
+  apps: ScopeApp[];
   skills: ScopeSkill[];
   manageable: boolean;
-}
-
-interface DirectoryMatch {
-  principalId: string;
-  displayName: string;
-  type: string;
 }
 
 export const contextsState = {
@@ -85,6 +98,10 @@ export const contextsState = {
   resourcesScope: null as string | null,
   resourcesLoading: false,
   resourcesNotice: "",
+  pins: [] as CoreSession[],
+  pinsScope: null as string | null,
+  canPin: false,
+  pinsBusyId: null as string | null,
   createOpen: false,
   createName: "",
   createSaving: false,
@@ -131,6 +148,7 @@ async function fetchContexts(): Promise<CoreContext[]> {
   contextsState.list = result.contexts ?? [];
   contextsState.loaded = true;
   contextsState.loadedAt = Date.now();
+  renderSidebarTop();
   return contextsState.list;
 }
 
@@ -143,6 +161,10 @@ export function resetContextsState(): void {
   contextsState.resourcesScope = null;
   contextsState.resourcesLoading = false;
   contextsState.resourcesNotice = "";
+  contextsState.pins = [];
+  contextsState.pinsScope = null;
+  contextsState.canPin = false;
+  contextsState.pinsBusyId = null;
   contextsState.createOpen = false;
   contextsState.createName = "";
   contextsState.createSaving = false;
@@ -176,22 +198,27 @@ export async function renderContexts(): Promise<void> {
   contextsLoading = true;
   drawContexts();
   try {
-    await Promise.all([fetchContexts(), refreshSessions({ silent: true })]);
+    await Promise.all([
+      fetchContexts(),
+      refreshSessions({ silent: true }),
+      contextsState.selected ? loadScopeSessions(contextsState.selected) : null,
+    ]);
     if (seq !== appState.viewRenderSeq || appState.currentView !== "contexts") return;
   } catch (e) {
     if (seq !== appState.viewRenderSeq || appState.currentView !== "contexts") return;
     contextsNotice = errMessage(e, "Failed to load contexts.");
   }
   contextsLoading = false;
-  if (
-    contextsState.selected &&
-    contextsState.list.some((c) => c.scopeId === contextsState.selected) &&
-    contextsState.resourcesScope !== contextsState.selected
-  ) {
-    void loadScopeResources(contextsState.selected);
-    void loadAmbientPolicy(contextsState.selected, drawContexts);
+  if (contextsState.selected && contextsState.list.some((c) => c.scopeId === contextsState.selected)) {
+    if (contextsState.resourcesScope !== contextsState.selected) {
+      void loadScopeResources(contextsState.selected);
+      void loadAmbientPolicy(contextsState.selected, drawContexts);
+      void loadChannelHeader(contextsState.selected, drawContexts);
+    }
+    if (contextsState.pinsScope !== contextsState.selected) {
+      void loadScopePins(contextsState.selected);
+    }
     void loadContextModel(contextsState.selected, drawContexts);
-    void loadChannelHeader(contextsState.selected, drawContexts);
   }
   drawContexts();
 }
@@ -206,7 +233,7 @@ function contextMeta(c: CoreContext): { title: string; sub: string; glyph: IconN
     };
   }
   if (c.kind === "personal") {
-    return { title: "Personal", sub: "Just you — your web chats and DMs with the agent live here.", glyph: User };
+    return { title: "Personal", sub: "Just you. Your web chats and DMs with the agent live here.", glyph: User };
   }
   if (c.kind === "group") {
     return {
@@ -222,14 +249,21 @@ function contextMeta(c: CoreContext): { title: string; sub: string; glyph: IconN
   };
 }
 
-export async function ensureContexts(force = false): Promise<CoreContext[]> {
-  if (contextsState.loaded && !force) return contextsState.list;
-  try {
-    await fetchContexts();
-  } catch {
-    void 0;
-  }
-  return contextsState.list;
+let contextsInFlight: Promise<CoreContext[]> | null = null;
+
+export function ensureContexts(force = false): Promise<CoreContext[]> {
+  if (contextsState.loaded && !force) return Promise.resolve(contextsState.list);
+  if (contextsInFlight && !force) return contextsInFlight;
+  const settle = (): CoreContext[] => {
+    if (contextsInFlight === pending) contextsInFlight = null;
+    return contextsState.list;
+  };
+  const pending: Promise<CoreContext[]> = fetchContexts().then(settle, (error: unknown) => {
+    reportHandledError("web:contexts", error);
+    return settle();
+  });
+  contextsInFlight = pending;
+  return pending;
 }
 
 export function personalScopeId(): string | null {
@@ -237,15 +271,14 @@ export function personalScopeId(): string | null {
 }
 
 export function resolveProjectScope(contexts: readonly CoreContext[], slug: string): string | null {
-  if (slug.startsWith("channel:") || slug.startsWith("group:")) {
+  if (isSharedScopeId(slug)) {
     return contexts.some((context) => context.scopeId === slug) ? slug : null;
   }
-  const normalized = slug.toLowerCase();
-  const matches = contexts.filter((context) => {
-    const match = /^personal:([^@]+)@/.exec(context.scopeId);
-    return match?.[1]?.toLowerCase() === normalized;
-  });
-  return matches.length === 1 ? matches[0]!.scopeId : null;
+  const me = appState.me;
+  const own = me && contexts.some((context) => context.scopeId === me.personalScope);
+  return own && me.user.includes("@") && me.user.split("@")[0]!.toLowerCase() === slug.toLowerCase()
+    ? me.personalScope
+    : null;
 }
 
 function metaForScope(scopeId: string | null, fallbackName?: string | null): { title: string; glyph: IconNode } {
@@ -254,8 +287,8 @@ function metaForScope(scopeId: string | null, fallbackName?: string | null): { t
     const { title, glyph } = contextMeta(c);
     return { title, glyph };
   }
-  const shared = sharedContextLabel(scopeId, fallbackName ?? null);
-  if (shared) return { title: shared, glyph: scopeId?.startsWith("group:") ? Users : Hash };
+  const shared = sharedContextLabel(scopeId, fallbackName ?? scopeName(scopeId));
+  if (shared) return { title: shared, glyph: sharedScopeGlyph(scopeId) };
   if (scopeId?.startsWith("personal:") && scopeId !== personalScopeId())
     return { title: "Shared personal space", glyph: User };
   return { title: fallbackName?.trim() || "Personal", glyph: User };
@@ -265,50 +298,46 @@ export function scopeTitle(scopeId: string | null, fallbackName?: string | null)
   return metaForScope(scopeId, fallbackName).title;
 }
 
+export function contextScope(session: Pick<CoreSession, "scopeId">): string | null {
+  return isSharedChatScope(session.scopeId) ? null : session.scopeId;
+}
+
+export function scopeCrumb(scopeId: string | null, fallbackName?: string | null): string | null {
+  if (!scopeId || scopeId.startsWith("personal:")) return null;
+  return scopeTitle(scopeId, fallbackName);
+}
+
+export function scopeGlyph(scopeId: string | null, fallbackName?: string | null): IconNode {
+  return metaForScope(scopeId, fallbackName).glyph;
+}
+
 export function scopeChip(scopeId: string | null, fallbackName?: string | null): TemplateResult {
   const { title, glyph } = metaForScope(scopeId, fallbackName);
-  return html`<span class="scope-chip" title=${`In ${title}`}
-    >${icon(glyph, 12)}<span>${title.replace(/^#/, "")}</span></span
+  return html`<span class="scope-chip" ${tip(`In ${title}`)}
+    >${icon(glyph, 12)}<span dir="auto">${title.replace(/^#/, "")}</span></span
   >`;
 }
 
 export function scopeFilterControl(current: string | null, onSelect: (scopeId: string | null) => void): TemplateResult {
-  const label = current ? metaForScope(current).title : "All contexts";
-  const option = (scopeId: string | null, text: string, glyph: IconNode) => {
-    const active = (current ?? null) === scopeId;
-    return html`
-      <button
-        class="menu-option ${active ? "active" : ""}"
-        type="button"
-        role="menuitemradio"
-        aria-checked=${active ? "true" : "false"}
-        @click=${(e: Event) => {
-          e.stopPropagation();
-          closeFormMenus();
-          onSelect(scopeId);
-        }}
-      >
-        <span class="menu-option-label scope-option-label">${icon(glyph, 14)}<span>${text}</span></span>
-        ${active ? icon(Check, 15) : nothing}
-      </button>
-    `;
-  };
-  return html`
-    <div class="menu-control form-menu-control scope-filter">
-      <button class="menu-button" type="button" aria-haspopup="menu" aria-expanded="false" @click=${toggleFormMenu}>
-        ${icon(ListFilter, 14)}<span class="menu-label">Filter by: ${label}</span>${icon(ChevronDown, 14)}
-      </button>
-      <div class="menu-popover" role="menu" hidden>
-        <div class="menu-title">Filter by context</div>
-        ${option(null, "All contexts", Boxes)}
-        ${contextsState.list.map((c) => option(c.scopeId, contextMeta(c).title, contextMeta(c).glyph))}
-      </div>
-    </div>
-  `;
+  return menuSelect({
+    value: current,
+    prefix: "Filter by: ",
+    ariaLabel: "Filter by context",
+    className: "scope-filter",
+    onSelect,
+    options: [
+      { value: null, label: "All contexts", glyph: Boxes },
+      ...contextsState.list.map((c) => ({
+        value: c.scopeId,
+        label: contextMeta(c).title,
+        glyph: contextMeta(c).glyph,
+      })),
+    ],
+  });
 }
 
 function sessionsIn(scopeId: string): CoreSession[] {
-  return sessionsState.list
+  return sidebarSessions(sessionsState.list)
     .filter((s) => s.scopeId === scopeId && !s.archived)
     .sort((a, b) => activityOf(b) - activityOf(a));
 }
@@ -372,32 +401,20 @@ function gridTpl(): TemplateResult {
   }
   return html`
     <div class="project-grid-content">
-      <div class="pane-head">
+      <div class="list-page-head">
         <h1 class="pane-title">Projects</h1>
-        <div class="project-head-actions">
-          <button
-            class="pane-refresh"
-            type="button"
-            aria-label="Refresh projects"
-            title="Refresh projects"
-            @click=${() => void renderContexts()}
-          >
-            ${icon(RefreshCw, 17)}
-          </button>
+        <div class="list-page-actions">
           <button
             class="btn primary project-create-button"
             type="button"
             aria-label="New project"
-            title="New project"
             @click=${openCreateProject}
           >
             ${icon(FolderPlus, 15)}<span>New project</span>
           </button>
         </div>
-      </div>
-      <div class="list-toolbar project-toolbar">
         <label class="list-search"
-          ><span class="sr-only">Search projects</span
+          >${icon(Search, 16)}<span class="sr-only">Search projects</span
           ><input
             data-focus-key="contexts-search"
             type="search"
@@ -409,6 +426,8 @@ function gridTpl(): TemplateResult {
               drawContexts();
             }}
         /></label>
+      </div>
+      <div class="list-toolbar">
         <label class="list-select"
           ><span>Show</span>${fieldSelect({
             compact: true,
@@ -434,10 +453,11 @@ function contextRow(c: CoreContext): TemplateResult {
     .filter(Boolean)
     .join(" · ");
   return html`
-    <button class="context-row" type="button" title=${sub} @click=${() => selectContext(c.scopeId)}>
-      <span class="context-glyph">${icon(glyph, 15)}</span>
-      <span class="context-row-title">${title}</span>
-      ${c.isPrivate ? html`<span class="context-lock" title="Private channel">${icon(Lock, 12)}</span>` : nothing}
+    <button class="context-row" type="button" @click=${() => selectContext(c.scopeId)}>
+      <span class="context-glyph">${projectIconTpl(c.project?.icon, 17) ?? icon(glyph, 15)}</span>
+      <span class="context-row-title" dir="auto">${title}</span>
+      ${c.isPrivate ? html`<span class="context-lock" ${tip("Private channel")}>${icon(Lock, 12)}</span>` : nothing}
+      ${c.kind === "group" && !c.project ? groupAvatarStackTpl(c.groupMembers ?? [], "context-row-avatars") : nothing}
       <span class="context-row-meta">${meta}</span>
     </button>
   `;
@@ -446,18 +466,35 @@ function contextRow(c: CoreContext): TemplateResult {
 function detailTpl(c: CoreContext): TemplateResult {
   const { title, sub, glyph } = contextMeta(c);
   const sessions = sessionsIn(c.scopeId);
-  const completelyEmpty = sessions.length === 0 && scopeResourcesEmpty(c.scopeId);
+  const liveById = new Map(sessionsState.list.map((s) => [s.id, s]));
+  const pinned = (contextsState.pinsScope === c.scopeId ? contextsState.pins : []).map((s) => liveById.get(s.id) ?? s);
+  const pinnedIds = new Set(pinned.map((s) => s.id));
+  const unpinned = sessions.filter((s) => !pinnedIds.has(s.id));
+  const completelyEmpty = pinned.length === 0 && sessions.length === 0 && scopeResourcesEmpty(c.scopeId);
   return html`
     <div class="context-detail">
       <button class="context-back" type="button" @click=${() => selectContext(null)}>
         ${icon(ArrowLeft, 15)}<span>Projects</span>
       </button>
       <div class="context-detail-head">
-        <span class="context-glyph large">${icon(glyph, 22)}</span>
+        ${
+          c.project
+            ? html`<button
+                class="context-glyph large project-icon-trigger"
+                type="button"
+                aria-label=${c.project.icon ? "Change icon" : "Add icon"}
+                aria-haspopup="dialog"
+                ${tip(c.project.icon ? "Change icon" : "Add icon")}
+                @click=${(event: Event) => pickDetailIcon(event, c.scopeId)}
+              >
+                ${projectIconTpl(c.project.icon, 26) ?? icon(glyph, 22)}
+              </button>`
+            : html`<span class="context-glyph large">${icon(glyph, 22)}</span>`
+        }
         <div class="context-detail-titles">
           <h1 class="pane-title">
             ${title}
-            ${c.isPrivate ? html`<span class="context-lock" title="Private channel">${icon(Lock, 14)}</span>` : nothing}
+            ${c.isPrivate ? html`<span class="context-lock" ${tip("Private channel")}>${icon(Lock, 14)}</span>` : nothing}
           </h1>
           <div class="context-sub">
             ${c.project ? sub : `${sub} The agent's files and memory here are separate from your other contexts.`}
@@ -471,11 +508,25 @@ function detailTpl(c: CoreContext): TemplateResult {
                 </button>`
               : nothing
           }
-          <button class="btn primary context-new-chat" type="button" @click=${() => startChatIn(c)}>
-            ${icon(Plus, 15)}<span>New chat</span>
-          </button>
+          ${
+            pinned.length
+              ? html`<button
+                    class="btn primary context-new-chat"
+                    type="button"
+                    @click=${() => void openFromContext(pinned[0]!)}
+                  >
+                    ${icon(MessageSquare, 15)}<span>Chat</span>
+                  </button>
+                  <button class="btn context-new-chat" type="button" @click=${() => startChatIn(c)}>
+                    ${icon(Plus, 15)}<span>New chat</span>
+                  </button>`
+              : html`<button class="btn primary context-new-chat" type="button" @click=${() => startChatIn(c)}>
+                  ${icon(Plus, 15)}<span>New chat</span>
+                </button>`
+          }
         </div>
       </div>
+      ${contextsNotice ? html`<div class="status" role="alert">${contextsNotice}</div>` : nothing}
       <div class="context-workspace has-settings">
         <div class="context-workspace-main">
           ${
@@ -491,17 +542,42 @@ function detailTpl(c: CoreContext): TemplateResult {
                   </section>
                 `
               : html`
-                  <section class="context-panel context-conversations" aria-labelledby="context-conversations-title">
-                    <div class="context-panel-heading">
-                      <h2 class="context-panel-title" id="context-conversations-title">Conversations</h2>
-                      ${sessions.length ? html`<span class="context-panel-count">${sessions.length}</span>` : nothing}
-                    </div>
-                    ${
-                      sessions.length
-                        ? html`<div class="context-session-list">${sessions.map((s) => contextSessionRow(s))}</div>`
-                        : html`<div class="context-inline-empty">No conversations yet.</div>`
-                    }
-                  </section>
+                  ${
+                    pinned.length
+                      ? html`<section
+                          class="context-panel context-conversations"
+                          aria-labelledby="context-pinned-title"
+                        >
+                          <div class="context-panel-heading">
+                            <h2 class="context-panel-title" id="context-pinned-title">Pinned</h2>
+                            <span class="context-panel-count">${pinned.length}</span>
+                          </div>
+                          <div class="context-session-list">
+                            ${pinned.map((s) => contextSessionRow(s, c.scopeId, true))}
+                          </div>
+                        </section>`
+                      : nothing
+                  }
+                  ${
+                    unpinned.length || !pinned.length
+                      ? html`<section
+                          class="context-panel context-conversations"
+                          aria-labelledby="context-conversations-title"
+                        >
+                          <div class="context-panel-heading">
+                            <h2 class="context-panel-title" id="context-conversations-title">Conversations</h2>
+                            ${unpinned.length ? html`<span class="context-panel-count">${unpinned.length}</span>` : nothing}
+                          </div>
+                          ${
+                            unpinned.length
+                              ? html`<div class="context-session-list">
+                                  ${unpinned.map((s) => contextSessionRow(s, c.scopeId, false))}
+                                </div>`
+                              : html`<div class="context-inline-empty">No conversations yet.</div>`
+                          }
+                        </section>`
+                      : nothing
+                  }
                   ${resourceSections(c.scopeId)}
                 `
           }
@@ -518,7 +594,12 @@ function detailTpl(c: CoreContext): TemplateResult {
 function scopeResourcesEmpty(scopeId: string): boolean {
   const r = contextsState.resourcesScope === scopeId ? contextsState.resources : null;
   return Boolean(
-    r && r.files.length === 0 && r.crons.length === 0 && r.deployments.length === 0 && r.skills.length === 0,
+    r &&
+    r.files.length === 0 &&
+    r.webhooks.length === 0 &&
+    r.crons.length === 0 &&
+    r.apps.length === 0 &&
+    r.skills.length === 0,
   );
 }
 
@@ -567,7 +648,7 @@ async function linkProjectSlackChannel(context: CoreContext): Promise<void> {
     contextsState.slackValue = "";
   } catch (error) {
     if (resetSeq !== contextsResetSeq) return;
-    contextsState.slackError = errMessage(error, "Couldn't link that channel — you must be a member of it.");
+    contextsState.slackError = errMessage(error, "Couldn't link that channel. You must be a member of it.");
   } finally {
     if (resetSeq === contextsResetSeq) {
       contextsState.slackBusy = false;
@@ -608,12 +689,12 @@ function projectSlackLinked(context: CoreContext): TemplateResult {
   return html`
     <div class="project-member-row">
       <span class="context-glyph" aria-hidden="true">${icon(Hash, 15)}</span>
-      <span class="project-member-name">${linked.channelName}</span>
+      <span class="project-member-name" dir="auto">${linked.channelName}</span>
       <button
         class="project-icon-button danger"
         type="button"
         aria-label=${`Unlink #${linked.channelName}`}
-        title=${`Unlink #${linked.channelName}`}
+        ${tip(`Unlink #${linked.channelName}`)}
         ?disabled=${contextsState.slackBusy}
         @click=${() => void unlinkProjectSlackChannel(context)}
       >
@@ -689,7 +770,7 @@ function projectSlackIdle(): TemplateResult {
       ${icon(Hash, 15)}<span>Link a channel</span>
     </button>
     <p class="context-hint">
-      Give this project a home channel on Slack — the agent will post updates there, and everyone in the channel joins
+      Give this project a home channel on Slack. The agent will post updates there, and everyone in the channel joins
       the project.
     </p>
   `;
@@ -723,36 +804,30 @@ function projectMembersSection(context: CoreContext): TemplateResult {
       </div>
       <div class="project-member-list">
         ${projectPeople(context).map((principalId) => {
-          const label = memberLabel(context, principalId);
-          const viaChannel = Boolean(project.members.find((member) => member.principalId === principalId)?.viaChannel);
-          return html`
-            <div class="project-member-row">
-              <span class="project-member-avatar" aria-hidden="true">${initials(label)}</span>
-              <span class="project-member-name">${label}</span>
-              ${principalId === project.ownerId ? html`<span class="badge">Owner</span>` : nothing}
-              ${
-                viaChannel && project.slackChannel
-                  ? html`<span class="badge" title="Joined via the linked Slack channel"
-                      >#${project.slackChannel.channelName}</span
-                    >`
-                  : nothing
-              }
-              ${
-                isProjectOwner(context) && principalId !== project.ownerId && !viaChannel
-                  ? html`<button
-                      class="project-icon-button danger"
-                      type="button"
-                      aria-label=${`Remove ${label}`}
-                      title=${`Remove ${label}`}
-                      ?disabled=${contextsState.memberSearching || contextsState.memberBusy}
-                      @click=${() => void removeProjectMember(context, principalId)}
-                    >
-                      ${icon(X, 15)}
-                    </button>`
-                  : nothing
-              }
-            </div>
-          `;
+          const member = project.members.find((m) => m.principalId === principalId);
+          const displayName = member?.displayName || principalId;
+          const viaChannel = Boolean(member?.viaChannel);
+          return memberRowTpl({
+            principalId,
+            displayName,
+            avatarUrl: member?.avatarUrl,
+            self: principalId === appState.me?.user,
+            owner: principalId === project.ownerId,
+            badge:
+              viaChannel && project.slackChannel
+                ? html`<span class="badge" ${tip("Joined via the linked Slack channel")}
+                    ><bdi>#${project.slackChannel.channelName}</bdi></span
+                  >`
+                : nothing,
+            remove:
+              isProjectOwner(context) && principalId !== project.ownerId && !viaChannel
+                ? {
+                    label: `Remove ${displayName}`,
+                    disabled: contextsState.memberSearching || contextsState.memberBusy,
+                    run: () => void removeProjectMember(context, principalId),
+                  }
+                : undefined,
+          });
         })}
       </div>
       ${pickerOpen ? memberPicker(context) : nothing}
@@ -798,7 +873,7 @@ function memberPicker(context: CoreContext): TemplateResult {
           class="project-icon-button"
           type="submit"
           aria-label="Search"
-          title="Search"
+          ${tip("Search")}
           ?disabled=${contextsState.memberSearching || contextsState.memberBusy}
         >
           ${icon(Search, 15)}
@@ -807,29 +882,14 @@ function memberPicker(context: CoreContext): TemplateResult {
           class="project-icon-button"
           type="button"
           aria-label="Close"
-          title="Close"
+          ${tip("Close")}
           ?disabled=${contextsState.memberBusy}
           @click=${closeMemberPicker}
         >
           ${icon(X, 15)}
         </button>
       </div>
-      <div class="project-member-results">
-        ${matches.map(
-          (match) => html`
-            <button
-              class="project-member-result"
-              type="button"
-              ?disabled=${contextsState.memberSearching || contextsState.memberBusy}
-              @click=${() => void addProjectMember(context, match)}
-            >
-              <span class="project-member-avatar" aria-hidden="true">${initials(match.displayName)}</span>
-              <span class="project-member-name">${match.displayName}</span>
-              ${icon(Plus, 15)}
-            </button>
-          `,
-        )}
-      </div>
+      ${peopleResults(matches, contextsState.memberSearching || contextsState.memberBusy, (match) => void addProjectMember(context, match))}
       <div class="project-member-status" aria-live="polite">${memberStatus}</div>
     </form>
   `;
@@ -841,10 +901,16 @@ function resourceSections(scopeId: string): TemplateResult | typeof nothing {
   const r = contextsState.resources;
   if (!r) {
     return contextsState.resourcesLoading
-      ? html`<div class="empty compact">Loading this context's files, crons, apps and skills…</div>`
+      ? html`<div class="empty compact">Loading this context's files, webhooks, crons, apps and skills…</div>`
       : html``;
   }
-  if (r.files.length === 0 && r.crons.length === 0 && r.deployments.length === 0 && r.skills.length === 0) {
+  if (
+    r.files.length === 0 &&
+    r.webhooks.length === 0 &&
+    r.crons.length === 0 &&
+    r.apps.length === 0 &&
+    r.skills.length === 0
+  ) {
     return nothing;
   }
   const manage = r.manageable;
@@ -866,7 +932,8 @@ function resourceSections(scopeId: string): TemplateResult | typeof nothing {
           )
         : nothing
     }
-    ${r.deployments.length ? resourceGroup("Apps", r.deployments.map(deploymentRow)) : nothing}
+    ${r.webhooks.length ? resourceGroup("Webhooks", r.webhooks.map(webhookRow)) : nothing}
+    ${r.apps.length ? resourceGroup("Apps", r.apps.map(appRow)) : nothing}
   `;
 }
 
@@ -910,9 +977,9 @@ async function deleteScopeSkill(id: string): Promise<void> {
 }
 
 function resourceGroup(label: string, rows: TemplateResult[]): TemplateResult {
-  const view = label === "Apps" ? "deploys" : label.toLowerCase();
+  const view = label.toLowerCase();
   const scope = contextsState.resourcesScope;
-  const supportsScopeLink = view === "files" || view === "deploys";
+  const supportsScopeLink = view === "files" || view === "apps";
   const href = `${UI_BASE}/${encodeURIComponent(view)}${scope && supportsScopeLink ? `?scope=${encodeURIComponent(scope)}` : ""}`;
   return html`
     <section class="context-panel context-resource-group">
@@ -928,7 +995,7 @@ function resourceGroup(label: string, rows: TemplateResult[]): TemplateResult {
 function fileRow(f: ScopeFile): TemplateResult {
   return html`
     <div class="context-session-row context-resource-row">
-      <span class="context-session-title">${f.name}</span>
+      <span class="context-session-title" dir="auto">${f.name}</span>
       <span class="context-session-meta">
         <span>${formatBytes(f.sizeBytes)}</span>
         <span>${relTime(f.createdAt)}</span>
@@ -936,13 +1003,30 @@ function fileRow(f: ScopeFile): TemplateResult {
           f.openable
             ? html`<a
                 class="context-resource-link"
-                href=${withBase(`/api/files/${encodeURIComponent(f.id)}/content`)}
+                href=${fileContentUrl(f.id, f.name)}
+                @click=${(event: MouseEvent) => previewFile(event, f.name, fileContentUrl(f.id, f.name), f.mimetype)}
                 target="_blank"
                 rel="noreferrer"
                 >Open</a
               >`
             : nothing
         }
+      </span>
+    </div>
+  `;
+}
+
+function webhookRow(w: WebhookView): TemplateResult {
+  let lastRun = "never fired";
+  if (w.lastError) lastRun = "error";
+  else if (w.lastFiredAt) lastRun = relTime(w.lastFiredAt);
+  return html`
+    <div class="context-session-row context-resource-row">
+      <span class="context-session-title">${actionSnippet(w.action)}</span>
+      <span class="context-session-meta">
+        <span class="badge">${w.verification.scheme}</span>
+        <span class="badge">${w.enabled ? "enabled" : "disabled"}</span>
+        <span>${lastRun}</span>
       </span>
     </div>
   `;
@@ -955,11 +1039,11 @@ function cronRow(c: CronView, manage = false): TemplateResult {
   const busy = resourceBusy.has(`cron:${c.id}`);
   return html`
     <div class="context-session-row context-resource-row">
-      <span class="context-session-title">${c.title ?? actionSnippet(c.message ?? c.action ?? "")}</span>
+      <span class="context-session-title" dir="auto">${c.title ?? actionSnippet(c.message ?? c.action ?? "")}</span>
       <span class="context-session-meta">
         <span class="badge">${cronScheduleSummary(c)}</span>
         <span class="badge">${status}</span>
-        <span title=${cronRunSummaryTitle(c)}>${cronRunSummary(c)}</span>
+        <span ${tip(cronRunSummaryTitle(c))}>${cronRunSummary(c)}</span>
         ${
           manage && !c.archived
             ? html`
@@ -991,7 +1075,7 @@ function skillRow(s: ScopeSkill, manage = false): TemplateResult {
   const busy = resourceBusy.has(`skill:${s.id}`);
   return html`
     <div class="context-session-row context-resource-row">
-      <span class="context-session-title">${s.name}</span>
+      <span class="context-session-title" dir="auto">${s.name}</span>
       <span class="context-session-meta">
         ${s.description ? html`<span class="context-resource-desc">${s.description}</span>` : nothing}
         <span class="badge">${s.status}</span>
@@ -1012,10 +1096,10 @@ function skillRow(s: ScopeSkill, manage = false): TemplateResult {
   `;
 }
 
-function deploymentRow(d: ScopeDeployment): TemplateResult {
+function appRow(d: ScopeApp): TemplateResult {
   return html`
     <div class="context-session-row context-resource-row">
-      <span class="context-session-title">${d.name}</span>
+      <span class="context-session-title" dir="auto">${d.name}</span>
       <span class="context-session-meta">
         <span class="badge">v${d.currentVersion}</span>
         <span class="badge">${d.status}</span>
@@ -1065,7 +1149,7 @@ function createProjectDialog(): TemplateResult | typeof nothing {
             class="project-icon-button"
             type="button"
             aria-label="Close new project"
-            title="Close"
+            ${tip("Close")}
             @click=${closeCreateProject}
           >
             ${icon(X, 16)}
@@ -1121,6 +1205,43 @@ export async function renameProject(project: CoreProject, name: string): Promise
   }
 }
 
+function pickDetailIcon(event: Event, scopeId: string): void {
+  const anchor = event.currentTarget as HTMLElement;
+  const project = contextsState.list.find((context) => context.scopeId === scopeId)?.project;
+  if (!project) return;
+  openProjectIconPicker({
+    anchor,
+    current: project.icon,
+    onPick: async (value) => {
+      const latest = contextsState.list.find((context) => context.scopeId === scopeId)?.project;
+      const error = latest ? await setProjectIcon(latest, value) : "This project is no longer available.";
+      renderList();
+      return error;
+    },
+  });
+}
+
+onCustomEmojiLoaded(() => {
+  if (appState.currentView === "contexts") drawContexts();
+});
+
+export async function setProjectIcon(project: CoreProject, value: ProjectIcon | null): Promise<string | null> {
+  try {
+    const updated = projectFromResponse(
+      await api(`/api/projects/${encodeURIComponent(project.id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ icon: value }),
+      }),
+    );
+    if (!updated) return "Couldn't change the project icon: unexpected response from the server.";
+    upsertProject(updated);
+    if (appState.currentView === "contexts") drawContexts();
+    return null;
+  } catch (e) {
+    return errMessage(e, "Couldn't change the project icon.");
+  }
+}
+
 function projectFromResponse(response: unknown): CoreProject | null {
   const project = (response as { project?: CoreProject } | null)?.project;
   if (
@@ -1154,6 +1275,7 @@ function upsertProject(project: CoreProject): CoreContext {
   contextsState.list = [next, ...contextsState.list.filter((context) => context.scopeId !== scopeId)];
   contextsState.loaded = loaded;
   if (loaded) contextsState.loadedAt = Date.now();
+  renderSidebarTop();
   return next;
 }
 
@@ -1287,9 +1409,9 @@ async function runMemberSearch(context: CoreContext, query: string): Promise<voi
   contextsState.memberSearching = true;
   drawContexts();
   try {
-    const response = await api<{ matches?: DirectoryMatch[] }>(`/api/directory/resolve?q=${encodeURIComponent(query)}`);
+    const matches = await searchInternalPeople(query);
     if (searchSeq !== memberSearchSeq || contextsState.memberProjectId !== projectId) return;
-    contextsState.memberMatches = (response.matches ?? []).filter((match) => match.type === "internal");
+    contextsState.memberMatches = matches;
     contextsState.memberSearchedQuery = query;
   } catch (error) {
     if (searchSeq !== memberSearchSeq || contextsState.memberProjectId !== projectId) return;
@@ -1380,8 +1502,9 @@ async function loadScopeResources(scopeId: string): Promise<void> {
     if (stale()) return;
     contextsState.resources = {
       files: r.files ?? [],
+      webhooks: r.webhooks ?? [],
       crons: r.crons ?? [],
-      deployments: r.deployments ?? [],
+      apps: r.apps ?? [],
       skills: r.skills ?? [],
       manageable: r.manageable === true,
     };
@@ -1396,18 +1519,71 @@ async function loadScopeResources(scopeId: string): Promise<void> {
   }
 }
 
-function contextSessionRow(s: CoreSession): TemplateResult {
-  const surface = surfaceOf(s);
-  const readOnly = !isContinuable(s, appState.me?.user ?? "");
-  return html`
+async function loadScopePins(scopeId: string): Promise<void> {
+  contextsState.pins = [];
+  contextsState.pinsScope = scopeId;
+  contextsState.canPin = false;
+  const seq = appState.viewRenderSeq;
+  const stale = () =>
+    seq !== appState.viewRenderSeq || appState.currentView !== "contexts" || contextsState.selected !== scopeId;
+  try {
+    const view = await fetchScopePins(scopeId);
+    if (stale()) return;
+    contextsState.pins = view.sessions ?? [];
+    contextsState.canPin = view.canPin === true;
+  } catch (e) {
+    if (stale()) return;
+    contextsNotice = errMessage(e, "Failed to load pinned conversations.");
+  } finally {
+    if (!stale()) drawContexts();
+  }
+}
+
+async function toggleScopePin(scopeId: string, sessionId: string, pinned: boolean): Promise<void> {
+  if (contextsState.pinsBusyId) return;
+  contextsState.pinsBusyId = sessionId;
+  contextsNotice = "";
+  drawContexts();
+  try {
+    const view = await setScopePin(scopeId, sessionId, pinned);
+    if (contextsState.selected === scopeId) {
+      contextsState.pins = view.sessions ?? [];
+      contextsState.canPin = view.canPin === true;
+    }
+    if (scopeId === personalScopeId()) void refreshSessions({ silent: true });
+  } catch (e) {
+    contextsNotice = errMessage(e, pinned ? "Couldn't unpin that conversation." : "Couldn't pin that conversation.");
+  } finally {
+    contextsState.pinsBusyId = null;
+    drawContexts();
+  }
+}
+
+function contextSessionRow(s: CoreSession, scopeId: string, pinned: boolean): TemplateResult {
+  const readOnly = !s.canContinue;
+  const title = groupDmTitle(s);
+  const rowBtn = html`
     <button class="context-session-row" type="button" @click=${() => void openFromContext(s)}>
-      <span class="context-session-title">${groupDmTitle(s)}</span>
+      <span class="context-session-title" dir="auto">${title}</span>
       <span class="context-session-meta">
-        ${surface === "slack" ? html`<span class="surface surface-slack">${slackLogo(13)}</span>` : html`<span class="badge">${surface}</span>`}
-        ${readOnly ? html`<span class="ro-lock" title="Read-only — replies happen on the original surface">${icon(Lock, 12)}</span>` : nothing}
+        ${surfaceOf(s) === "chat" ? chatSurfaceMark(s, 13, "surface surface-mark") : html`<span class="badge">${surfaceOf(s)}</span>`}
+        ${readOnly ? html`<span class="ro-lock" ${tip("Read-only. Replies happen on the original surface")}>${icon(Lock, 12)}</span>` : nothing}
         <span>${relTime(activityOf(s))}</span>
       </span>
     </button>
+  `;
+  if (!contextsState.canPin || contextsState.pinsScope !== scopeId) return rowBtn;
+  return html`
+    <div class="context-session-item${pinned ? " pinned" : ""}">
+      ${rowBtn}
+      ${pinToggleButton({
+        pinned,
+        busy: contextsState.pinsBusyId === s.id,
+        ariaLabel: pinned ? `Unpin ${title}` : `Pin ${title}`,
+        tooltip: pinned ? "Unpin" : "Pin",
+        onClick: () => void toggleScopePin(scopeId, s.id, pinned),
+      })}
+    </div>
   `;
 }
 
@@ -1429,13 +1605,20 @@ function selectContext(scopeId: string | null): void {
   contextsState.resourcesScope = null;
   contextsState.resourcesNotice = "";
   contextsState.resourcesLoading = false;
+  contextsState.pins = [];
+  contextsState.pinsScope = null;
+  contextsState.canPin = false;
+  contextsState.pinsBusyId = null;
+  contextsNotice = "";
   resetAmbientPolicy();
   resetContextModel();
   resetChannelHeader();
   syncUrlFromState();
   drawContexts();
   if (scopeId) {
+    void loadScopeSessions(scopeId).then(drawContexts).catch(swallowAs("web-ui: load context chats", undefined));
     void loadScopeResources(scopeId);
+    void loadScopePins(scopeId);
     void loadAmbientPolicy(scopeId, drawContexts);
     void loadContextModel(scopeId, drawContexts);
     void loadChannelHeader(scopeId, drawContexts);
@@ -1443,7 +1626,7 @@ function selectContext(scopeId: string | null): void {
 }
 
 function startChatIn(c: CoreContext): void {
-  mainConversation().newChat(c.kind === "personal" ? undefined : { scopeId: c.scopeId, name: c.name });
+  startNewChat(c.kind === "personal" ? null : c.scopeId, c.name);
 }
 
 async function openFromContext(s: CoreSession): Promise<void> {

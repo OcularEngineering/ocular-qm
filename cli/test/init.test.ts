@@ -1,15 +1,17 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runInit } from "../src/commands/init.ts";
 import { CONFIG_FILENAME, loadConfigInDir } from "../src/config.ts";
 import { cliVersion } from "../src/manifest.ts";
-import { parseToolDescriptor, validateSandboxLayer } from "../src/sandbox-layer.ts";
+import { validateSandboxLayer } from "../src/sandbox-layer.ts";
+import { parseToolDescriptor } from "../src/tool-descriptor.ts";
 import { SERVICE_NAMES, VIRTUAL_SERVICE_NAMES } from "../src/services.ts";
-import { renderEnvExample } from "../src/secrets.ts";
+import { computedSecrets, renderEnvExample } from "../src/secrets.ts";
+import { readEnvFile } from "../src/util.ts";
 import { runChecks } from "../src/commands/check.ts";
 import { renderTerraformVars } from "../src/terraform.ts";
 import { requiredSlackScopes, slackManifestBotScopes } from "../src/backends/doctor.ts";
@@ -57,27 +59,18 @@ test("init scaffolds a loadable config, generated local secrets, and a valid san
     assert.equal(config.orgId, "acme");
     assert.equal(config.target, "docker");
     assert.equal(config.publicUrl, "http://localhost:8082");
-    assert.equal(config.env.core?.HARNESS, "pi");
-    assert.equal(config.modelProvider, "anthropic", "init names a base model provider by default");
-    assert.deepEqual(config.sandbox, { app: "acme-sandboxes" });
+    assert.equal(config.sandbox, undefined);
+    assert.deepEqual(config.services, ["core", "auth"]);
+    assert.deepEqual(config.secretEnv?.core, { ADMIN_GRANTS: "ADMIN_GRANTS" });
+    assert.equal(config.env.auth?.AUTH_EMAIL_TRANSPORT, "resend");
 
     const env = readFileSync(join(dir, ".env.example"), "utf8");
     assert.equal(env, renderEnvExample(config), ".env.example is exactly renderEnvExample output");
-    // The scaffold names anthropic as the base model provider, so its key is required
-    // rather than deferred to Admin; the providers not selected stay optional.
     for (const line of ["CORE_SIGNING_SECRET=", "SKILL_SIGNING_SECRET=", "ANTHROPIC_API_KEY="]) {
       assert.ok(env.split("\n").includes(line), `.env.example should require ${line}`);
     }
-    for (const line of ["# OPENROUTER_API_KEY=  # optional"]) {
+    for (const line of ["# OPENROUTER_API_KEY=  # optional", "# OPENAI_API_KEY=  # optional"]) {
       assert.ok(env.split("\n").includes(line), `.env.example should offer ${line}`);
-    }
-    // OPENAI_API_KEY answers to two independent rules; the catalog lists both so neither
-    // route to requiring it is hidden behind the other.
-    for (const line of [
-      '# Needed when env.core.HARNESS is "codex" or modelProvider is "openai".',
-      "# OPENAI_API_KEY=",
-    ]) {
-      assert.ok(env.split("\n").includes(line), `.env.example should defer ${line}`);
     }
     assert.ok(env.includes("# Generate with: openssl rand -hex 32"), "mintable secrets carry their generation command");
     const localEnv = readFileSync(join(dir, ".env"), "utf8");
@@ -86,8 +79,12 @@ test("init scaffolds a loadable config, generated local secrets, and a valid san
     assert.ok(coreSecret, "init generates a strong core signing key");
     assert.ok(skillSecret, "init generates a strong skill signing key");
     assert.notEqual(coreSecret, skillSecret, "generated keys are independent");
+    for (const name of ["PORTAL_SESSION_SECRET", "AUTH_TOKEN_SECRET", "AUTH_CLIENT_SECRET"])
+      assert.match(localEnv, new RegExp(`^${name}=[a-f0-9]{64}$`, "m"), `init generates ${name} for docker sign-in`);
+    for (const line of ["ADMIN_GRANTS=", "AUTH_ALLOWED_EMAILS="])
+      assert.ok(env.split("\n").includes(line), `.env.example should require ${line} for docker sign-in`);
     assert.equal(statSync(join(dir, ".env")).mode & 0o777, 0o600, ".env is owner-readable only");
-    for (const stale of ["HARNESS=", "ORG_ID=", "PORT=", "SESSION_STORE"]) {
+    for (const stale of ["HARNESS=", "ORG_ID=", "PORT="]) {
       assert.ok(!env.includes(stale), `.env.example should not offer ${stale} as a value to fill in`);
     }
 
@@ -132,14 +129,33 @@ test("init scaffolds a loadable config, generated local secrets, and a valid san
   }
 });
 
+test("init mints every locally mintable secret, including the broker signing key", () => {
+  const base = mkdtempSync(join(tmpdir(), "qm-init-"));
+  try {
+    const dir = join(base, "acme");
+    quiet(() => runInit({ dir, org: "acme", target: "fly" }));
+    const { config } = loadConfigInDir(dir);
+    const env = readEnvFile(join(dir, ".env"));
+    const mintable = computedSecrets(config).filter((secret) => secret.required && secret.generate);
+    assert.ok(
+      mintable.some((secret) => secret.name === "AUTH_SIGNING_JWK"),
+      "the broker signing key is mintable",
+    );
+    for (const secret of mintable) assert.ok(env.get(secret.name), `init should mint ${secret.name}`);
+    assert.doesNotThrow(() => JSON.parse(env.get("AUTH_SIGNING_JWK")!), "the broker signing key is a JSON Web Key");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
 test("init --target fly scaffolds the full hosted topology and both Slack apps", () => {
   const dir = mkdtempSync(join(tmpdir(), "qm-init-fly-"));
   try {
     quiet(() => runInit({ dir, org: "acme", target: "fly" }));
     const { config } = loadConfigInDir(dir);
     assert.equal(config.target, "fly");
-    assert.deepEqual(config.services, ["core", "slack", "web-ui", "admin", "portal", "auth"]);
-    assert.equal(config.publicUrl, "https://acme-portal.fly.dev");
+    assert.deepEqual(config.services, ["core", "slack", "auth"]);
+    assert.equal(config.publicUrl, "https://acme-core.fly.dev");
     assert.equal(config.flyOrg, "personal");
     assert.ok(config.region, "region is scaffolded");
     assert.equal(config.appPrefix, "acme");
@@ -155,22 +171,17 @@ test("init --target fly scaffolds the full hosted topology and both Slack apps",
     assert.deepEqual(config.secretEnv?.core, { ADMIN_GRANTS: "ADMIN_GRANTS" });
     assert.equal(config.env.slack?.SLACK_IDENTITY_EMAIL, "1");
     assert.equal(config.env.auth?.AUTH_EMAIL_TRANSPORT, "resend");
-    assert.equal(config.env.portal?.OIDC_PRINCIPAL_CLAIM, undefined, "the broker derives every OIDC_* value");
+    assert.equal(config.env.core?.OIDC_PRINCIPAL_CLAIM, undefined, "the broker derives every OIDC_* value");
     const env = readFileSync(join(dir, ".env.example"), "utf8");
-    for (const line of [
-      "ADMIN_GRANTS=",
-      "AUTH_ALLOWED_EMAILS=",
-      "AUTH_EMAIL_FROM=",
-      "RESEND_API_KEY=",
-      "PORTAL_SESSION_SECRET=",
-      "ANTHROPIC_API_KEY=",
-    ]) {
+    for (const line of ["ADMIN_GRANTS=", "AUTH_ALLOWED_EMAILS=", "PORTAL_SESSION_SECRET=", "ANTHROPIC_API_KEY="]) {
       assert.ok(env.split("\n").includes(line), `.env.example should require ${line} for the fly scaffold`);
     }
     for (const line of [
       "# OPENROUTER_API_KEY=  # optional",
       "# SLACK_APP_TOKEN=  # optional",
       "# SLACK_BOT_TOKEN=  # optional",
+      "# AUTH_EMAIL_FROM=  # optional",
+      "# RESEND_API_KEY=  # optional",
     ]) {
       assert.ok(env.split("\n").includes(line), `.env.example should offer ${line}`);
     }
@@ -194,11 +205,15 @@ test("init --email-transport smtp scaffolds smtp keys only and a matching config
     assert.equal(config.env.auth?.AUTH_EMAIL_TRANSPORT, "smtp");
     const env = readFileSync(join(dir, ".env.example"), "utf8");
     assert.equal(env, renderEnvExample(config));
-    for (const line of ["SMTP_HOST=", "SMTP_USERNAME=", "SMTP_PASSWORD="]) {
-      assert.ok(env.split("\n").includes(line), `.env.example should require ${line}`);
+    for (const line of ["# SMTP_HOST=  # optional", "# SMTP_USERNAME=  # optional", "# SMTP_PASSWORD=  # optional"]) {
+      assert.ok(env.split("\n").includes(line), `.env.example should offer ${line}`);
     }
-    assert.ok(!env.includes("RESEND_API_KEY"), "the unselected resend transport's key stays out of .env.example");
-    assert.ok(!readFileSync(join(dir, ".env"), "utf8").includes("RESEND_API_KEY"), "and out of .env");
+    assert.ok(
+      env.split("\n").includes("# RESEND_API_KEY=  # optional"),
+      "the unselected resend transport's key stays optional: core alone uses it for external-user invitations",
+    );
+    assert.ok(!env.split("\n").includes("RESEND_API_KEY="), "and is never required");
+    assert.ok(!readFileSync(join(dir, ".env"), "utf8").split("\n").includes("RESEND_API_KEY="), "in .env either");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -219,11 +234,11 @@ test("init keeps stable qm Slack branding for long org ids", () => {
   }
 });
 
-test("init derives sandbox.app from --org", () => {
+test("init scaffolds no sandbox block — sandboxes boot stock platform images", () => {
   const dir = mkdtempSync(join(tmpdir(), "qm-init-"));
   try {
     quiet(() => runInit({ dir, org: "globex" }));
-    assert.deepEqual(loadConfigInDir(dir).config.sandbox, { app: "globex-sandboxes" });
+    assert.equal(loadConfigInDir(dir).config.sandbox, undefined);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -236,8 +251,7 @@ test("init --target aws scaffolds the full hosted topology, Terraform, and the o
     const { config } = loadConfigInDir(dir);
     assert.equal(config.target, "aws");
     assert.equal(config.publicUrl, "https://acme.example.com");
-    assert.deepEqual(config.services, ["core", "slack", "web-ui", "admin", "portal", "auth"]);
-    assert.equal(config.env.core?.HARNESS, "pi");
+    assert.deepEqual(config.services, ["core", "slack", "auth"]);
     assert.equal(config.env.core?.AWS_DEPLOY_IMAGE, "acme-qm-sandbox");
     assert.equal(config.env.core?.AWS_PUBLIC_ORIGIN_URL, "http://replace-with-alb-hostname");
     assert.equal(config.env.slack?.SLACK_IDENTITY_EMAIL, "1");
@@ -250,7 +264,7 @@ test("init --target aws scaffolds the full hosted topology, Terraform, and the o
       cpu: 2048,
       memory: 4096,
     });
-    assert.deepEqual(Object.keys(config.aws?.services ?? {}), ["core", "web-ui", "admin", "portal", "auth"]);
+    assert.deepEqual(Object.keys(config.aws?.services ?? {}), ["core"]);
     for (const name of ["main.tf", "outputs.tf", "variables.tf", "versions.tf", "terraform.tfvars"]) {
       assert.ok(existsSync(join(dir, "infra", name)), `infra/${name} is scaffolded`);
     }
@@ -259,22 +273,18 @@ test("init --target aws scaffolds the full hosted topology, Terraform, and the o
     assert.match(tfvars, /github_repository\s*= "replace-me\/repository"/);
     assert.match(tfvars, /deploy_microvm_image\s*= "acme-qm-sandbox"/);
     assert.match(tfvars, /certificate_arn\s*= ""/);
+    assert.doesNotMatch(tfvars, /db_instance_class/);
     assert.match(readFileSync(join(dir, "infra", "main.tf"), "utf8"), /desired_count\s*= 0/);
     const env = readFileSync(join(dir, ".env.example"), "utf8").split("\n");
-    for (const name of [
-      "ADMIN_GRANTS=",
-      "PUBLIC_API_URL=",
-      "AUTH_ALLOWED_EMAILS=",
-      "AUTH_EMAIL_FROM=",
-      "RESEND_API_KEY=",
-      "ANTHROPIC_API_KEY=",
-    ]) {
+    for (const name of ["ADMIN_GRANTS=", "PUBLIC_API_URL=", "AUTH_ALLOWED_EMAILS=", "ANTHROPIC_API_KEY="]) {
       assert.ok(env.includes(name), `hosted AWS scaffold requires ${name}`);
     }
     for (const name of [
       "# OPENROUTER_API_KEY=  # optional",
       "# SLACK_BOT_TOKEN=  # optional",
       "# SLACK_APP_TOKEN=  # optional",
+      "# AUTH_EMAIL_FROM=  # optional",
+      "# RESEND_API_KEY=  # optional",
     ]) {
       assert.ok(env.includes(name), `hosted AWS scaffold offers deferred ${name}`);
     }
@@ -424,6 +434,26 @@ test("init merges every AWS secret and generated-state ignore into an existing f
     ])
       assert.ok(rules.includes(rule), `${rule} is ignored`);
     assert.equal(rules.filter(Boolean).at(-1), ".env", ".env is the final matching rule");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Render init ignores the state file and its interrupted-write temporary file", () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-init-render-ignore-"));
+  try {
+    execFileSync("git", ["init"], { cwd: dir, stdio: "ignore" });
+    quiet(() => runInit({ dir, org: "acme", target: "render", repo: "https://github.com/acme/qm", branch: "main" }));
+    for (const name of ["render.resources.json", "render.resources.json.tmp"]) {
+      writeFileSync(join(dir, name), "{}");
+      assert.equal(execFileSync("git", ["check-ignore", name], { cwd: dir, encoding: "utf8" }).trim(), name);
+    }
+    for (const name of [".render.lock", ".render.lock-123"]) {
+      mkdirSync(join(dir, name));
+      const owner = `${name}/owner`;
+      writeFileSync(join(dir, owner), "123");
+      assert.equal(execFileSync("git", ["check-ignore", owner], { cwd: dir, encoding: "utf8" }).trim(), owner);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

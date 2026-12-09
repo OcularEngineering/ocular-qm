@@ -1,11 +1,12 @@
+import { awsCoreHostnames } from "./aws-routing.ts";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { awsWorkloadArchitecture, type QmConfig } from "./config.ts";
 import { CliError, ok } from "./log.ts";
 import { computedSecrets } from "./secrets.ts";
-import { isServiceName, serviceDef } from "./services.ts";
-import { canonicalJson } from "./util.ts";
+import { isServiceName, PUBLIC_PORT, serviceDef } from "./services.ts";
+import { canonicalJson } from "./canonical-json.ts";
 
 const DERIVED_VARS = new Set([
   "org_id",
@@ -13,6 +14,7 @@ const DERIVED_VARS = new Set([
   "region",
   "cluster_name",
   "public_url",
+  "core_public_hosts",
   "cloud_map_namespace",
   "secrets_prefix",
   "github_oidc_provider_arn",
@@ -21,12 +23,14 @@ const DERIVED_VARS = new Set([
   "transfer_lifecycle_prefix",
   "deploy_microvm_image",
   "deploy_microvm_execution_role_arn",
+  "db_instance_class",
   "services",
   "secret_names",
 ]);
 
 const OPERATOR_DEFAULTS: Record<string, string> = {
   github_repository: "replace-me/repository",
+  github_subject_prefix: "",
   github_ref: "refs/heads/main",
   certificate_arn: "",
 };
@@ -72,33 +76,107 @@ function hclString(source: string, name: string): string | undefined {
   }
 }
 
+function hclJson(source: string, name: string): unknown {
+  const assignment = hclAssignment(source, name);
+  const raw = assignment?.slice(assignment.indexOf("=") + 1).trim();
+  try {
+    return raw === undefined ? undefined : JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+}
+
+function assertSafeAssumeRoleTransition(config: QmConfig, existing: string): void {
+  if (!config.aws) return;
+  const previous = hclJson(existing, "services");
+  if (typeof previous !== "object" || previous === null || Array.isArray(previous)) return;
+  for (const [name, prior] of Object.entries(previous)) {
+    if (typeof prior !== "object" || prior === null || Array.isArray(prior)) continue;
+    const next = config.aws.services[name];
+    if (!next) continue;
+    const managedArn = `arn:aws:iam::${config.aws.accountId}:role/${config.aws.cluster}-${name === "core" ? "core" : name}-task`;
+    const priorRole = (prior as Record<string, unknown>)["task_role_arn"];
+    const priorManaged = (prior as Record<string, unknown>)["manage_task_role"] === true;
+    const currentRole = typeof priorRole === "string" ? priorRole : managedArn;
+    const nextRole =
+      next.taskRoleArn ??
+      (name === "core" || next.assumeRoleArns?.length
+        ? managedArn
+        : `arn:aws:iam::${config.aws.accountId}:role/${config.aws.cluster}-task`);
+    if (
+      name !== "core" &&
+      !priorManaged &&
+      priorRole === managedArn &&
+      !next.taskRoleArn &&
+      Boolean(next.assumeRoleArns?.length)
+    ) {
+      throw new CliError(
+        `aws.services.${name}.taskRoleArn cannot be removed because ${managedArn} is externally managed; keep the explicit ARN or import the role into Terraform first`,
+      );
+    }
+    if (name !== "core" && priorManaged && nextRole !== managedArn) {
+      throw new CliError(
+        `aws.services.${name}.taskRoleArn cannot replace the Terraform-managed role ${managedArn}; keep that role for this workload`,
+      );
+    }
+    const priorArns = (prior as Record<string, unknown>)["assume_role_arns"];
+    if (!Array.isArray(priorArns) || priorArns.length === 0) continue;
+    if (currentRole !== nextRole) {
+      throw new CliError(
+        `aws.services.${name}.taskRoleArn cannot change while its existing assumeRoleArns policy is active; first remove assumeRoleArns while keeping taskRoleArn set to ${currentRole}, apply and deploy, then change taskRoleArn in a later change`,
+      );
+    }
+  }
+}
+
+function managedTaskRoles(existing: string): Set<string> {
+  const services = hclJson(existing, "services");
+  if (typeof services !== "object" || services === null || Array.isArray(services)) return new Set();
+  return new Set(
+    Object.entries(services)
+      .filter(
+        ([, service]) =>
+          typeof service === "object" &&
+          service !== null &&
+          !Array.isArray(service) &&
+          (service as Record<string, unknown>)["manage_task_role"] === true,
+      )
+      .map(([name]) => name),
+  );
+}
+
 function derivedValues(
   config: QmConfig,
-  declared: readonly string[],
+  managedRoles = new Set<string>(),
 ): { strings: Record<string, string>; json: Record<string, unknown> } {
   if (!config.aws) throw new CliError("terraform rendering requires target aws and an aws block");
   const aws = config.aws;
-  if (aws.deployEnvironment && !declared.includes("github_environment")) {
-    throw new CliError(
-      "the vendored AWS scaffold predates aws.deployEnvironment; update infra/variables.tf and infra/main.tf from the current scaffold before configuring it",
-    );
-  }
   const services = Object.fromEntries(
-    Object.entries(aws.services).map(([name, service]) => [
-      name,
-      {
-        ecr_repository: service!.ecrRepository,
-        ecs_service: service!.ecsService,
-        cpu: service!.cpu,
-        memory: service!.memory,
-        architecture: awsWorkloadArchitecture(config, name),
-        internal_port: isServiceName(name) ? serviceDef(name).docker.internalPort : 8080,
-        ...(service!.taskRoleArn ? { task_role_arn: service!.taskRoleArn } : {}),
-        ...(service!.executionRoleArn ? { execution_role_arn: service!.executionRoleArn } : {}),
-      },
-    ]),
+    Object.entries(aws.services).map(([name, service]) => {
+      const manageTaskRole =
+        name !== "core" &&
+        (managedRoles.has(name) || (!service!.taskRoleArn && Boolean(service!.assumeRoleArns?.length)));
+      return [
+        name,
+        {
+          ecr_repository: service!.ecrRepository,
+          ecs_service: service!.ecsService,
+          cpu: service!.cpu,
+          memory: service!.memory,
+          architecture: awsWorkloadArchitecture(config, name),
+          internal_port: isServiceName(name) ? serviceDef(name).docker.internalPort : 8080,
+          ...(name === "core" ? { public_port: PUBLIC_PORT } : {}),
+          ...(service!.publicPaths ? { public_paths: service!.publicPaths } : {}),
+          ...(service!.taskRoleArn ? { task_role_arn: service!.taskRoleArn } : {}),
+          ...(service!.executionRoleArn ? { execution_role_arn: service!.executionRoleArn } : {}),
+          ...(service!.assumeRoleArns !== undefined ? { assume_role_arns: service!.assumeRoleArns } : {}),
+          ...(manageTaskRole ? { manage_task_role: true } : {}),
+        },
+      ];
+    }),
   );
   const secrets = computedSecrets(config);
+  const corePublicHosts = aws.sharedAlb ? [] : awsCoreHostnames(config).sort();
   return {
     strings: {
       org_id: config.orgId,
@@ -109,14 +187,16 @@ function derivedValues(
       cloud_map_namespace: aws.networking.cloudMapNamespace,
       secrets_prefix: aws.secretsPrefix,
       github_oidc_provider_arn: `arn:aws:iam::${aws.accountId}:oidc-provider/token.actions.githubusercontent.com`,
-      ...(declared.includes("github_environment") ? { github_environment: aws.deployEnvironment ?? "" } : {}),
+      github_environment: aws.deployEnvironment ?? "",
       object_store_bucket: awsObjectStoreBucket(config),
       transfer_lifecycle_prefix: `${config.env.core?.S3_PREFIX ?? ""}transfer/`,
-      deploy_microvm_image: config.env.core!.AWS_DEPLOY_IMAGE!,
+      deploy_microvm_image: config.env.core?.AWS_DEPLOY_IMAGE?.trim() || config.orgId,
       deploy_microvm_execution_role_arn:
         config.env.core?.AWS_DEPLOY_EXEC_ROLE_ARN ?? `arn:aws:iam::${aws.accountId}:role/${aws.cluster}-microvm-exec`,
+      ...(aws.dbInstanceClass ? { db_instance_class: aws.dbInstanceClass } : {}),
     },
     json: {
+      ...(corePublicHosts.length ? { core_public_hosts: corePublicHosts } : {}),
       services,
       secret_names: secrets.map((secret) => secret.name),
     },
@@ -138,11 +218,16 @@ export function awsObjectStoreBucket(config: QmConfig): string {
 export function terraformVars(
   config: QmConfig,
   existing = "",
-  declared: string[] = [...Object.keys(OPERATOR_DEFAULTS), "github_environment"],
+  declared: string[] = Object.keys(OPERATOR_DEFAULTS),
 ): string {
-  const { strings, json } = derivedValues(config, declared);
+  assertSafeAssumeRoleTransition(config, existing);
+  const { strings, json } = derivedValues(config, managedTaskRoles(existing));
   const line = (name: string, value: string): string => `${name.padEnd(19)} = ${value}`;
   const lines = Object.entries(strings).map(([name, value]) => line(name, JSON.stringify(value)));
+  if (!config.aws?.dbInstanceClass) {
+    const preserved = hclAssignment(existing, "db_instance_class");
+    if (preserved !== undefined) lines.push(preserved);
+  }
   for (const name of new Set([...Object.keys(OPERATOR_DEFAULTS), ...declared])) {
     if (DERIVED_VARS.has(name)) continue;
     const preserved = hclAssignment(existing, name);
@@ -154,26 +239,15 @@ export function terraformVars(
   return lines.join("\n");
 }
 
-export function terraformVarsDrift(
-  config: QmConfig,
-  existing: string,
-  declared: string[] = ["github_environment"],
-): string[] {
-  const { strings, json } = derivedValues(config, declared);
+export function terraformVarsDrift(config: QmConfig, existing: string): string[] {
+  const { strings, json } = derivedValues(config, managedTaskRoles(existing));
   const drift: string[] = [];
   for (const [name, value] of Object.entries(strings)) {
     if (hclString(existing, name) !== value) drift.push(name);
   }
-  for (const [name, value] of Object.entries(json)) {
-    const assignment = hclAssignment(existing, name);
-    const raw = assignment?.slice(assignment.indexOf("=") + 1).trim();
-    let parsed: unknown;
-    try {
-      parsed = raw === undefined ? undefined : JSON.parse(raw);
-    } catch {
-      parsed = undefined;
-    }
-    if (canonicalJson(parsed) !== canonicalJson(value)) drift.push(name);
+  for (const [name, value] of Object.entries({ core_public_hosts: [], ...json })) {
+    const live = hclJson(existing, name) ?? (name === "core_public_hosts" ? [] : undefined);
+    if (canonicalJson(live) !== canonicalJson(value)) drift.push(name);
   }
   return drift;
 }
@@ -183,11 +257,31 @@ function declaredInDir(configDir: string): string[] | undefined {
   return existsSync(path) ? declaredVariables(readFileSync(path, "utf8")) : undefined;
 }
 
+export function assertTerraformScaffoldSupportsConfig(config: QmConfig, configDir: string): void {
+  if (!config.aws || !existsSync(join(configDir, "infra", "terraform.tfvars"))) return;
+  const read = (name: string): string => {
+    const path = join(configDir, "infra", name);
+    return existsSync(path) ? readFileSync(path, "utf8") : "";
+  };
+  const scaffoldVersion = Number(hclJson(read("main.tf"), "qm_scaffold_version") ?? 0);
+  if (scaffoldVersion < 4) {
+    throw new CliError(
+      "the vendored AWS scaffold predates core serving the public front door; follow the AWS upgrade steps in the deployment guide to replace infra/main.tf and infra/variables.tf with the current scaffold",
+    );
+  }
+}
+
 export function renderTerraformVars(config: QmConfig, configDir: string): void {
   const path = join(configDir, "infra", "terraform.tfvars");
   if (!existsSync(path)) throw new CliError(`${path} does not exist; scaffold it with qm init --target aws`);
+  assertTerraformScaffoldSupportsConfig(config, configDir);
   const existing = readFileSync(path, "utf8");
   const declared = declaredInDir(configDir);
+  if (declared && !declared.includes("core_public_hosts") && derivedValues(config).json["core_public_hosts"]) {
+    throw new CliError(
+      "the vendored AWS scaffold predates core API host routing; update infra/variables.tf and infra/main.tf from the current scaffold before configuring apiUrl or the apps domain",
+    );
+  }
   writeFileSync(path, terraformVars(config, existing, ...(declared ? [declared] : [])));
   ok("rendered infra/terraform.tfvars from the QM deployment config");
 }

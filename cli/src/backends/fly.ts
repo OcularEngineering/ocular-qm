@@ -1,7 +1,7 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CliError, bold, die, dim, errMessage, header, note, ok, step, warn } from "../log.ts";
 import {
@@ -22,6 +22,8 @@ import {
   brandEnvOf,
   orgEnv,
   runnableServices,
+  hostedServiceEnv,
+  serviceHost,
   serviceDef,
   virtualServiceEnv,
   type ServiceCtx,
@@ -37,9 +39,14 @@ import {
   type QmConfig,
 } from "../config.ts";
 import { discoverPlugins, type ResolvedPlugin } from "../plugins.ts";
-import { computedSecrets, runtimeSecretNames, secretDestinations, secretsForService } from "../secrets.ts";
-import { flySandboxRepository, imageRepository, pinnedByDigest, recordSandboxPin } from "../commands/sandbox.ts";
-import { manifestRef } from "../manifest.ts";
+import {
+  computedSecrets,
+  validatedSecrets,
+  runtimeSecretNames,
+  secretDestinations,
+  secretsForService,
+} from "../secrets.ts";
+import { isPlaceholderRef, manifestRef } from "../manifest.ts";
 import { CONNECTIVITY_CODES, CoreUnreachableError, type DeploymentLayerTransport } from "../deployment-layer.ts";
 
 const flyServiceCtx = (config: QmConfig, appPrefix: string, deployAppPrefix: string): ServiceCtx => {
@@ -49,40 +56,105 @@ const flyServiceCtx = (config: QmConfig, appPrefix: string, deployAppPrefix: str
     orgId: config.orgId,
     deployAppPrefix,
     publicUrl: config.publicUrl,
-    hasPortal: config.services.includes("portal"),
     hasAuth: config.services.includes("auth"),
     ...(config.env.auth?.AUTH_ALLOWED_EMAIL_DOMAIN
       ? { authAllowedEmailDomain: config.env.auth.AUTH_ALLOWED_EMAIL_DOMAIN }
       : {}),
     ...(brand ? { brand } : {}),
     coreUrl: `http://${appPrefix}-core.internal:8080`,
-    authUrl: `http://${appPrefix}-auth.flycast`,
   };
 };
 
 const FLY_RESPONSE = "QM_LAYER_RESPONSE=";
 const FLY_REMOTE_ERROR = "QM_LAYER_ERROR=";
 const FLY_REQUEST_TIMEOUT_MS = 120_000;
+const FLY_EXEC_TIMEOUT_SEC = 120;
+const FLY_EXEC_ARG_BYTES = 64 * 1024;
+const FLY_APP_NOT_FOUND = /could not find app|app not found/i;
+const FLY_MACHINES_API = "https://api.machines.dev/v1";
 
-function flyRequest(config: QmConfig, method: "GET" | "PUT", body: string): { status: number; body: string } {
-  const app = `${appPrefixOf(config)}-core`;
-  const script = `const fs=require("node:fs"),{createHmac}=require("node:crypto");const fail=error=>{const code=error&&(error.cause&&error.cause.code||error.code);console.log(${JSON.stringify(FLY_REMOTE_ERROR)}+JSON.stringify({message:error&&error.message?error.message:String(error),...(typeof code==="string"?{code}:{})}))};try{const method=${JSON.stringify(method)},path="/v1/deployment-layer",body=fs.readFileSync(0,"utf8"),timestamp=Math.floor(Date.now()/1000),canonical=method+"\\n"+path+"\\n"+body,secret=process.env.CORE_SIGNING_SECRET;if(!secret)throw new Error("CORE_SIGNING_SECRET is not set on core");const signature=createHmac("sha256",secret).update("v0:"+timestamp+":"+canonical).digest("hex");fetch("http://127.0.0.1:"+(process.env.PORT||8080)+path,{method,headers:{"content-type":"application/json","x-timestamp":String(timestamp),"x-signature":"v0="+signature},...(method==="PUT"?{body}: {})}).then(async response=>console.log(${JSON.stringify(FLY_RESPONSE)}+JSON.stringify({status:response.status,body:await response.text()}))).catch(fail)}catch(error){fail(error)}`;
-  const encoded = Buffer.from(script).toString("base64");
-  const command = `node -e "eval(Buffer.from('${encoded}','base64').toString())"`;
-  let output: string;
+function classifyFlyReachability(app: string, detail: string): never {
+  if (FLY_APP_NOT_FOUND.test(detail)) throw new CliError(`Fly app ${app} not found: ${detail}`);
+  throw new CoreUnreachableError(`could not reach the Fly core: ${detail}`);
+}
+
+function flyCoreMachineId(app: string): string {
+  let raw: string;
   try {
-    output = execFileSync(flyBin(), ["ssh", "console", "-a", app, "-C", command], {
-      encoding: "utf8",
-      input: body,
-      stdio: ["pipe", "pipe", "pipe"],
-      timeout: FLY_REQUEST_TIMEOUT_MS,
-    });
+    raw = fly(["status", "-a", app, "--json"]);
   } catch (error) {
-    const detail = error as { stdout?: string; stderr?: string; message?: string };
-    const text = `${detail.stderr ?? ""}${detail.stdout ?? ""}`.trim() || detail.message || "fly ssh failed";
-    if (/could not find app|app not found/i.test(text)) throw new CliError(`Fly app ${app} not found: ${text}`);
-    throw new CoreUnreachableError(`could not reach the Fly core: ${text}`);
+    classifyFlyReachability(app, errMessage(error));
   }
+  if (FLY_APP_NOT_FOUND.test(raw)) classifyFlyReachability(app, raw);
+  let parsed: { Machines?: Array<{ id?: string; ID?: string; state?: string }> };
+  try {
+    parsed = JSON.parse(raw) as typeof parsed;
+  } catch {
+    throw new CoreUnreachableError(`could not reach the Fly core: fly status returned invalid JSON`);
+  }
+  const machine = parsed.Machines?.find((entry) => entry.state === "started") ?? parsed.Machines?.[0];
+  const machineId = machine?.id ?? machine?.ID;
+  if (!machineId) throw new CoreUnreachableError(`could not reach the Fly core: no machine on ${app}`);
+  return machineId;
+}
+
+function flyApiAuthorization(): string {
+  try {
+    const token = process.env.FLY_API_TOKEN?.trim() || fly(["auth", "token"]).trim();
+    if (!token) throw new Error("Fly API token is missing");
+    return token.startsWith("FlyV1") || token.startsWith("Bearer ") ? token : `Bearer ${token}`;
+  } catch (error) {
+    throw new CoreUnreachableError(`could not reach the Fly core: ${errMessage(error)}`);
+  }
+}
+
+function flyExecOutput(payload: unknown): string {
+  const { stdout, stderr } = (payload ?? {}) as { stdout?: unknown; stderr?: unknown };
+  return [stdout, stderr].filter((value): value is string => typeof value === "string" && value !== "").join("\n");
+}
+
+async function flyRequest(
+  config: QmConfig,
+  method: "GET" | "PUT",
+  body: string,
+): Promise<{ status: number; body: string }> {
+  const app = `${appPrefixOf(config)}-core`;
+  const script = `const{createHmac}=require("node:crypto");const fail=error=>{const code=error&&(error.cause&&error.cause.code||error.code);console.log(${JSON.stringify(FLY_REMOTE_ERROR)}+JSON.stringify({message:error&&error.message?error.message:String(error),...(typeof code==="string"?{code}:{})}))};try{const method=${JSON.stringify(method)},path="/v1/deployment-layer",body=Buffer.from(process.argv.slice(1).join(""),"base64").toString("utf8"),timestamp=Math.floor(Date.now()/1000),canonical=method+"\\n"+path+"\\n"+body,secret=process.env.CORE_SIGNING_SECRET;if(!secret)throw new Error("CORE_SIGNING_SECRET is not set on core");const signature=createHmac("sha256",secret).update("v0:"+timestamp+":"+canonical).digest("hex");fetch("http://127.0.0.1:"+(process.env.PORT||8080)+path,{method,headers:{"content-type":"application/json","x-timestamp":String(timestamp),"x-signature":"v0="+signature},...(method==="PUT"?{body}: {})}).then(async response=>console.log(${JSON.stringify(FLY_RESPONSE)}+JSON.stringify({status:response.status,body:await response.text()}))).catch(fail)}catch(error){fail(error)}`;
+  const encodedBody = Buffer.from(body).toString("base64");
+  const bodyArgs = Array.from({ length: Math.ceil(encodedBody.length / FLY_EXEC_ARG_BYTES) }, (_, index) =>
+    encodedBody.slice(index * FLY_EXEC_ARG_BYTES, (index + 1) * FLY_EXEC_ARG_BYTES),
+  );
+  const machineId = flyCoreMachineId(app);
+  let response: Response;
+  let text: string;
+  try {
+    response = await fetch(
+      `${FLY_MACHINES_API}/apps/${encodeURIComponent(app)}/machines/${encodeURIComponent(machineId)}/exec`,
+      {
+        method: "POST",
+        headers: {
+          authorization: flyApiAuthorization(),
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          command: ["node", "-e", script, ...bodyArgs],
+          timeout: FLY_EXEC_TIMEOUT_SEC,
+        }),
+        signal: AbortSignal.timeout(FLY_REQUEST_TIMEOUT_MS),
+      },
+    );
+    text = await response.text();
+  } catch (error) {
+    throw new CoreUnreachableError(`could not reach the Fly core: ${errMessage(error)}`);
+  }
+  if (!response.ok) classifyFlyReachability(app, text || `HTTP ${response.status}`);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new CoreUnreachableError(`could not reach the Fly core: unparseable machine exec response`);
+  }
+  const output = flyExecOutput(parsed);
   const remoteError = output.split("\n").find((value) => value.startsWith(FLY_REMOTE_ERROR));
   if (remoteError) {
     const detail = JSON.parse(remoteError.slice(FLY_REMOTE_ERROR.length)) as { message?: string; code?: string };
@@ -97,9 +169,8 @@ function flyRequest(config: QmConfig, method: "GET" | "PUT", body: string): { st
   return JSON.parse(line.slice(FLY_RESPONSE.length)) as { status: number; body: string };
 }
 
-/** Deployment-layer transport for Fly: a signed request executed on the core VM over fly ssh. */
 export const flyDeploymentLayerTransport: DeploymentLayerTransport = (opts) =>
-  Promise.resolve(flyRequest(opts.config, opts.method, opts.body));
+  flyRequest(opts.config, opts.method, opts.body);
 
 import { doctorCommon, localDoctorSecrets, requireFlyAuth } from "./doctor.ts";
 
@@ -117,7 +188,6 @@ export interface FlyUpOpts {
 
 interface FlyCtx {
   config: QmConfig;
-  templateRoot: string;
   generatedRoot: string;
   commandCwd: string;
   sourceRoot?: string;
@@ -220,6 +290,29 @@ function stageSecret(app: string, name: string, value: string): void {
   if (result.status !== 0) throw new CliError(`failed to stage ${name} on ${app}`);
 }
 
+export function stageFlyEmailAllowlist(
+  config: QmConfig,
+  configDir: string,
+  selectedWorkloads: ReadonlySet<string>,
+): void {
+  const values = readEnvFile(join(configDir, ".env"));
+  const value = deploymentSecretValue("AUTH_ALLOWED_EMAILS", values.get("AUTH_ALLOWED_EMAILS"));
+  if (value === undefined) return;
+  if (isInvalidSecret("AUTH_ALLOWED_EMAILS", value)) {
+    throw new CliError("required secret AUTH_ALLOWED_EMAILS is missing or invalid");
+  }
+  const secret = computedSecrets(config).find((candidate) => candidate.name === "AUTH_ALLOWED_EMAILS");
+  if (!secret) return;
+  const staged: string[] = [];
+  for (const [workload, names] of secretDestinations(secret)) {
+    if (!selectedWorkloads.has(workload)) continue;
+    const app = `${appPrefixOf(config)}-${workload}`;
+    for (const name of names) stageSecret(app, name, value);
+    staged.push(app);
+  }
+  if (staged.length) step(`AUTH_ALLOWED_EMAILS: staged from .env on ${staged.join(", ")}`);
+}
+
 function flySensitive(args: string[], failure: string): string {
   const result = spawnSync(flyBin(), args, { encoding: "utf8" });
   if (result.status !== 0) throw new CliError(failure);
@@ -239,8 +332,7 @@ const flyOwnershipMarker = (flyOrg: string, orgId: string, appPrefix: string): s
 
 function deriveToml(ctx: FlyCtx, service: ServiceName): string {
   const spec = serviceDef(service).fly!;
-  const nested = join(ctx.templateRoot, service, "fly.toml");
-  const base = readFileSync(existsSync(nested) ? nested : join(ctx.templateRoot, `${service}.toml`), "utf8");
+  const base = readFileSync(join(flyTemplateRoot(), `${service}.toml`), "utf8");
   const sandboxEnv = service === "core" ? sandboxCoreEnv(ctx.config).env : {};
   const virtualEnv = service === "core" ? virtualServiceEnv(ctx.config.services, ctx.config.env) : {};
   const modelEnv: Record<string, string> =
@@ -250,18 +342,9 @@ function deriveToml(ctx: FlyCtx, service: ServiceName): string {
           ...(ctx.config.modelProvider ? { MODEL_PROVIDER: ctx.config.modelProvider } : {}),
         }
       : {};
-  const configuredEnv = { ...ctx.config.env[service] };
-  if (service === "core") {
-    delete configuredEnv.FLY_ORG;
-    delete configuredEnv.FLY_DEPLOY_BASE_IMAGE;
-  }
-  const deploymentEnv =
-    service === "core"
-      ? {
-          ...(ctx.flyOrg ? { FLY_ORG: ctx.flyOrg } : {}),
-          ...(sandboxEnv.FLY_BASE_IMAGE ? { FLY_DEPLOY_BASE_IMAGE: sandboxEnv.FLY_BASE_IMAGE } : {}),
-        }
-      : {};
+  const configuredEnv = hostedServiceEnv(ctx.config.services, ctx.config.env, service);
+  if (service === "core") delete configuredEnv.FLY_ORG;
+  const deploymentEnv: Record<string, string> = service === "core" && ctx.flyOrg ? { FLY_ORG: ctx.flyOrg } : {};
   const overrides: Record<string, string> = {
     ...spec.managed(ctx.serviceCtx),
     ...sandboxEnv,
@@ -342,7 +425,6 @@ export function derivedTomlFor(config: QmConfig, service: ServiceName, repoRoot:
   const deployAppPrefix = config.deployAppPrefix ?? `${appPrefix}-d`;
   const ctx: FlyCtx = {
     config,
-    templateRoot: join(repoRoot, "deploy"),
     generatedRoot: join(repoRoot, "deploy", "stacks", ".generated"),
     commandCwd: repoRoot,
     sourceRoot: repoRoot,
@@ -365,8 +447,6 @@ function writeDerived(ctx: FlyCtx, service: ServiceName): string {
   writeFileSync(path, deriveToml(ctx, service));
   return path;
 }
-
-const FLY_APP_NOT_FOUND = /app not found|Could not find App/i;
 
 function secretNames(app: string): Set<string> | undefined {
   const out = fly(["secrets", "list", "-a", app], { allow: FLY_APP_NOT_FOUND });
@@ -447,7 +527,7 @@ export function flyS3ProbeCommand(): string {
 }
 
 function flyS3RoundTrip(app: string, machineId: string): void {
-  fly(["ssh", "console", "-a", app, "--machine", machineId, "--command", flyS3ProbeCommand(), "--quiet"]);
+  fly(["machine", "exec", "-a", app, machineId, flyS3ProbeCommand(), "--timeout", String(FLY_EXEC_TIMEOUT_SEC)]);
 }
 
 export function flyLiveSessionCommand(): string {
@@ -455,7 +535,7 @@ export function flyLiveSessionCommand(): string {
 }
 
 function flyLiveSession(app: string, machineId: string): void {
-  fly(["ssh", "console", "-a", app, "--machine", machineId, "--command", flyLiveSessionCommand(), "--quiet"]);
+  fly(["machine", "exec", "-a", app, machineId, flyLiveSessionCommand(), "--timeout", String(FLY_EXEC_TIMEOUT_SEC)]);
 }
 
 function flyOrgApps(flyOrg: string): Set<string> {
@@ -505,16 +585,6 @@ function ensureApp(app: string, flyOrg: string, orgId: string, appPrefix: string
   }
   fly(["secrets", "set", "--stage", "-a", app, `${marker}=1`]);
   note(`app ${app}: created`);
-}
-
-function assertOwnedApp(app: string, flyOrg: string, orgId: string, appPrefix: string): void {
-  if (!flyOrgApps(flyOrg).has(app)) {
-    throw new CliError(`app ${app} is not present in configured Fly organization ${flyOrg}`);
-  }
-  const marker = flyOwnershipMarker(flyOrg, orgId, appPrefix);
-  if (!secretNames(app)?.has(marker)) {
-    throw new CliError(`app ${app} is not marked as owned by deployment ${flyDeploymentId(flyOrg, orgId, appPrefix)}`);
-  }
 }
 
 function ensurePostgres(ctx: FlyCtx): void {
@@ -590,11 +660,22 @@ export function mpgDirectUrl(statusOutput: string, clusterId: string): string {
   return url.toString();
 }
 
-function ensureFlycast(app: string): void {
-  const ips = fly(["ips", "list", "-a", app]);
-  if (/private/i.test(ips)) return;
-  fly(["ips", "allocate-v6", "--private", "-a", app]);
-  note(`flycast: allocated private v6 for ${app}`);
+function ensurePublicIngress(app: string): void {
+  let ips: Array<{ Type?: string }>;
+  try {
+    ips = JSON.parse(fly(["ips", "list", "-a", app, "--json"]) || "[]");
+  } catch {
+    throw new CliError(`fly ips list returned invalid JSON for ${app}`);
+  }
+  const types = new Set(ips.map((ip) => ip.Type));
+  if (!types.has("v6")) {
+    fly(["ips", "allocate-v6", "-a", app]);
+    note(`public ingress: allocated v6 for ${app}`);
+  }
+  if (!types.has("v4") && !types.has("shared_v4")) {
+    fly(["ips", "allocate-v4", "--shared", "-a", app]);
+    note(`public ingress: allocated shared v4 for ${app}`);
+  }
 }
 
 interface FlyImageDetail {
@@ -672,24 +753,6 @@ function imageSourceFor(ctx: FlyCtx, opts: FlyUpOpts): ImageSource | undefined {
   return { kind: "manifest" };
 }
 
-const SAFE_AFTER_CORE = new Set<ServiceName>(["web-ui", "admin", "portal", "auth"]);
-
-export function flyDeployPhases(services: ServiceName[]): ServiceName[][] {
-  const phases: ServiceName[][] = [];
-  const remaining = [...services];
-  const coreIndex = remaining.indexOf("core");
-  if (coreIndex !== -1) {
-    phases.push(["core"]);
-    remaining.splice(coreIndex, 1);
-  }
-  const parallel = remaining.filter((s) => SAFE_AFTER_CORE.has(s));
-  if (parallel.length) phases.push(parallel);
-  for (const s of remaining) {
-    if (!SAFE_AFTER_CORE.has(s)) phases.push([s]);
-  }
-  return phases;
-}
-
 function resolveServices(config: QmConfig, only?: ServiceName[]): ServiceName[] {
   const runnable = runnableServices(config.services);
   for (const s of runnable) {
@@ -715,7 +778,6 @@ function sourceRootFor(configDir: string, explicit?: string): string | undefined
     const root = resolve(explicit);
     return existsSync(join(root, "package.json")) &&
       existsSync(join(root, "src", "index.ts")) &&
-      existsSync(join(root, "deploy", "core", "fly.toml")) &&
       existsSync(join(root, "deploy", "core", "Dockerfile"))
       ? root
       : undefined;
@@ -733,12 +795,11 @@ function sourceRootFor(configDir: string, explicit?: string): string | undefined
     (root) =>
       existsSync(join(root, "package.json")) &&
       existsSync(join(root, "src", "index.ts")) &&
-      existsSync(join(root, "deploy", "core", "fly.toml")) &&
       existsSync(join(root, "deploy", "core", "Dockerfile")),
   );
 }
 
-function packagedFlyTemplateRoot(): string {
+function flyTemplateRoot(): string {
   const source = fileURLToPath(new URL("../../templates/fly", import.meta.url));
   if (existsSync(source)) return source;
   return fileURLToPath(new URL("../../../templates/fly", import.meta.url));
@@ -756,7 +817,6 @@ function buildCtx(config: QmConfig, configDir: string, opts: Pick<FlyUpOpts, "bu
   const deployAppPrefix = config.deployAppPrefix ?? `${appPrefix}-d`;
   return {
     config,
-    templateRoot: sourceRoot ? join(sourceRoot, "deploy") : packagedFlyTemplateRoot(),
     generatedRoot: join(configDir, ".generated", "fly"),
     commandCwd: configDir,
     ...(sourceRoot ? { sourceRoot } : {}),
@@ -778,7 +838,7 @@ async function deployService(
   const spec = serviceDef(service).fly!;
   note(`\n=== deploying ${app} ===`);
   if (service === "core") timing.time(service, "Postgres ensure", () => ensurePostgres(ctx));
-  if (spec.flycast) timing.time(service, "Flycast ensure", () => ensureFlycast(app));
+  if (spec.publicIngress) timing.time(service, "public ingress ensure", () => ensurePublicIngress(app));
   const cfgPath = serviceCfgPath(ctx, service);
   const args = ["deploy", "--yes", "-c", cfgPath, ...spec.deployFlags];
   if (imageSource?.kind === "tagged") {
@@ -796,17 +856,6 @@ async function deployService(
   step(`fly ${args.join(" ")}`);
 
   await timing.timeAsync(service, "fly deploy", () => runFlyDeploy(args, ctx.commandCwd));
-}
-
-async function deployPhase(
-  ctx: FlyCtx,
-  phase: ServiceName[],
-  imageSource: ImageSource | undefined,
-  timing: ReturnType<typeof createTimingRecorder>,
-): Promise<void> {
-  if (phase.length > 1)
-    note(`\n=== deploying in parallel: ${phase.map((s) => `${ctx.appPrefix}-${s}`).join(", ")} ===`);
-  await settleAll(phase.map((s) => deployService(ctx, s, imageSource, timing)));
 }
 
 async function buildServiceImage(
@@ -860,14 +909,13 @@ function pluginTomlContent(
   flyOrg: string,
   orgId: string,
   publicUrl: string,
-  hasPortal: boolean,
   region: string,
   plugin: ResolvedPlugin,
   brand?: BrandEnv,
 ): string {
   const env: Record<string, string> = {
-    CORE_API_URL: `http://${appPrefix}-core.internal:8080`,
-    ...orgEnv(plugin.name, orgId, publicUrl, hasPortal, brand),
+    ...(plugin.coreAccess === false ? {} : { CORE_API_URL: `http://${appPrefix}-core.internal:8080` }),
+    ...orgEnv(plugin.name, orgId, publicUrl, brand),
     PORT: "8080",
     ...plugin.env,
     [FLY_DEPLOYMENT_ID_ENV]: flyDeploymentId(flyOrg, orgId, appPrefix),
@@ -893,7 +941,6 @@ export function derivedPluginTomlFor(config: QmConfig, plugin: ResolvedPlugin): 
     config.flyOrg ?? "",
     config.orgId,
     config.publicUrl,
-    config.services.includes("portal"),
     config.region ?? "",
     plugin,
     brandEnvOf(config),
@@ -910,7 +957,6 @@ function writePluginDerived(ctx: FlyCtx, plugin: ResolvedPlugin): string {
       ctx.flyOrg,
       ctx.orgId,
       ctx.config.publicUrl,
-      ctx.config.services.includes("portal"),
       ctx.region,
       plugin,
       brandEnvOf(ctx.config),
@@ -1000,7 +1046,7 @@ function runFlyDeploy(args: string[], cwd: string): Promise<void> {
 }
 
 function unsetDisabledSecurityScreenToken(config: QmConfig, appPrefix: string): void {
-  if (config.securityScreen) return;
+  if (config.securityScreen?.classifier === "proxy") return;
   const app = `${appPrefix}-core`;
   if (!secretNames(app)?.has("SECURITY_SCREEN_PROXY_TOKEN")) return;
   fly(["secrets", "unset", "--stage", "-a", app, "SECURITY_SCREEN_PROXY_TOKEN"]);
@@ -1013,6 +1059,21 @@ function unsetDisabledFlyPublisherToken(config: QmConfig, appPrefix: string): vo
   if (!secretNames(app)?.has("FLY_DEPLOY_API_TOKEN")) return;
   fly(["secrets", "unset", "--stage", "-a", app, "FLY_DEPLOY_API_TOKEN"]);
   note(`removed the disabled Fly app publisher token from ${app}`);
+}
+
+function unsetCorelessPluginCoreSecrets(plugins: ResolvedPlugin[], appPrefix: string): string[] {
+  const changed: string[] = [];
+  for (const plugin of plugins) {
+    if (plugin.coreAccess !== false) continue;
+    const app = `${appPrefix}-${plugin.name}`;
+    const existing = secretNames(app);
+    const names = ["CORE_API_URL", "CORE_SIGNING_SECRET"].filter((name) => existing?.has(name));
+    if (!names.length) continue;
+    fly(["secrets", "unset", "--stage", "-a", app, ...names]);
+    changed.push(app);
+    note(`removed core access from ${app}`);
+  }
+  return changed;
 }
 
 export async function flyUp(config: QmConfig, configDir: string, opts: FlyUpOpts = {}): Promise<void> {
@@ -1042,7 +1103,7 @@ export async function flyUp(config: QmConfig, configDir: string, opts: FlyUpOpts
             `--only "${name}": ${name} is a virtual service — it runs in-process on the core, so deploy it with --only core`,
           );
         }
-        svc.push(name as ServiceName);
+        svc.push(serviceHost(name) as ServiceName);
       } else if (pluginSet.has(name)) plg.add(name);
       else {
         throw new CliError(
@@ -1108,6 +1169,10 @@ export async function flyUp(config: QmConfig, configDir: string, opts: FlyUpOpts
       return;
     }
 
+    if (!opts.dryRun) {
+      stageFlyEmailAllowlist(config, configDir, new Set([...services, ...plugins.map((plugin) => plugin.name)]));
+    }
+
     const gateSecrets = (app: string, header: string, path: string, required: string[], timingKey: string): boolean => {
       const existing = timing.time(timingKey, "secret checks", () => secretNames(app)) ?? new Set<string>();
       const missing = required.filter((sec) => !existing.has(sec));
@@ -1134,11 +1199,12 @@ export async function flyUp(config: QmConfig, configDir: string, opts: FlyUpOpts
       ];
       if (gateSecrets(app, app, writeDerived(ctx, s), required, s)) missingAny = true;
     }
+    const corePluginNames = plugins.filter((plugin) => plugin.coreAccess !== false).map((plugin) => plugin.name);
     for (const p of plugins) {
       const app = pluginApp(ctx, p.name);
-      const required = secretsForService(config, p.name, [p.name])
+      const required = secretsForService(config, p.name, corePluginNames)
         .filter((secret) => secret.required)
-        .flatMap((secret) => runtimeSecretNames(p.name, secret, [p.name]));
+        .flatMap((secret) => runtimeSecretNames(p.name, secret, corePluginNames));
       if (gateSecrets(app, `${app} (plugin: ${p.kind})`, writePluginDerived(ctx, p), required, p.name)) {
         missingAny = true;
       }
@@ -1155,8 +1221,9 @@ export async function flyUp(config: QmConfig, configDir: string, opts: FlyUpOpts
       unsetDisabledSecurityScreenToken(config, ctx.appPrefix);
       unsetDisabledFlyPublisherToken(config, ctx.appPrefix);
     }
+    unsetCorelessPluginCoreSecrets(plugins, ctx.appPrefix);
 
-    for (const phase of flyDeployPhases(services)) await deployPhase(ctx, phase, imageSource, timing);
+    for (const service of services) await deployService(ctx, service, imageSource, timing);
     await deployPlugins(ctx, plugins, imageSource, timing);
     if (ctx.sourceRoot) recordServiceImages(ctx, services, opts.configPath);
 
@@ -1304,8 +1371,8 @@ export function flyLogs(
   const logArgs = (app: string): string[] => ["logs", "-a", app, ...(opts.follow ? [] : ["--no-tail"])];
 
   if (service) {
-    const resolved = service === "slack" ? "core" : service;
-    if (service === "slack") note("slack is a virtual service; showing core logs");
+    const resolved = serviceHost(service);
+    if (resolved !== service) note(`${service} runs in ${resolved}; showing ${resolved} logs`);
     const app = `${appPrefix}-${resolved}`;
     if (!which(flyBin())) {
       note(`flyctl not found — run:\n  ${flyBin()} ${logArgs(app).join(" ")}`);
@@ -1363,67 +1430,8 @@ export function flyDown(config: QmConfig, configDir: string): void {
   ok("down — all apps scaled to 0.");
 }
 
-export function flyPinSandbox(config: QmConfig, image: string, configDir = process.cwd()): void {
-  const appPrefix = appPrefixOf(config);
-  const app = `${appPrefix}-core`;
-  const flyOrg = config.flyOrg ?? "";
-  if (!flyOrgApps(flyOrg).has(app)) {
-    note(
-      `${app} is not deployed in Fly organization ${flyOrg} — no live core to roll; the pin only takes effect from the config's sandbox.image on the next \`qm up\``,
-    );
-    return;
-  }
-  assertOwnedApp(app, flyOrg, config.orgId, appPrefix);
-  let running: string;
-  try {
-    running = currentImage(app);
-  } catch {
-    note(
-      `${app} is not running — no live core to roll; the pin only takes effect from the config's sandbox.image on the next \`qm up\``,
-    );
-    return;
-  }
-  const pinned: QmConfig = { ...config, sandbox: { ...config.sandbox, image } };
-  const cfgPath = writeDerived(buildCtx(pinned, configDir, {}), "core");
-  if (secretNames(app)?.has("FLY_BASE_IMAGE")) {
-    fly(["secrets", "unset", "--stage", "-a", app, "FLY_BASE_IMAGE"]);
-    note(`removed the stale FLY_BASE_IMAGE secret on ${app}; the derived [env] pin is authoritative`);
-  }
-  fly(["deploy", "--yes", "-c", cfgPath, "--image", running, ...serviceDef("core").fly!.deployFlags]);
-  ok(`${app} now boots sandboxes from ${image}`);
-}
-
-export function flyRollback(config: QmConfig, configPath: string, to?: string): void {
-  if (!to) throw new CliError("Fly rollback requires --to <sandbox-sha-or-image>");
-  if (to.startsWith("sha256:") && !/^sha256:[a-f0-9]{64}$/.test(to)) {
-    throw new CliError(`rollback --to must resolve to an image tag or sha256 digest (got ${JSON.stringify(to)})`);
-  }
-  let image: string;
-  if (to.includes("/")) {
-    image = to;
-  } else {
-    let repository: string | undefined;
-    if (config.sandbox?.image) repository = imageRepository(config.sandbox.image);
-    else if (config.sandbox?.app) repository = flySandboxRepository(config.sandbox.app);
-    if (!repository) {
-      throw new CliError(
-        "rollback cannot derive an image repository: the config has no sandbox.app or sandbox.image — " +
-          "pass a full ref instead (--to <registry/repository@sha256:…>)",
-      );
-    }
-    image = to.startsWith("sha256:") ? `${repository}@${to}` : `${repository}:${to}`;
-  }
-  const digestRef = /^\S+@sha256:[a-f0-9]{64}$/;
-  const slash = image.lastIndexOf("/");
-  const colon = image.lastIndexOf(":");
-  const taggedRef = colon > slash && /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(image.slice(colon + 1));
-  if (image.includes("@") ? !digestRef.test(image) : !taggedRef) {
-    throw new CliError(`rollback --to must resolve to an image tag or sha256 digest (got ${JSON.stringify(image)})`);
-  }
-  const pinned = pinnedByDigest(image);
-  recordSandboxPin(configPath, pinned);
-  note(`recorded sandbox.image = ${pinned} in ${configPath}`);
-  flyPinSandbox(config, pinned, dirname(configPath));
+export function flyRollback(): void {
+  throw new CliError("rollback is not implemented for target fly");
 }
 
 export async function flyDoctor(config: QmConfig, configDir: string, envFile?: string): Promise<void> {
@@ -1433,6 +1441,9 @@ export async function flyDoctor(config: QmConfig, configDir: string, envFile?: s
   requireFlyAuth();
   const prefix = appPrefixOf(config);
   const pluginNames = discovered.plugins.map((plugin) => plugin.name);
+  const corePluginNames = discovered.plugins
+    .filter((plugin) => plugin.coreAccess !== false)
+    .map((plugin) => plugin.name);
   const failures: string[] = [];
   for (const workload of [...runnableServices(config.services), ...pluginNames]) {
     const app = `${prefix}-${workload}`;
@@ -1441,18 +1452,23 @@ export async function flyDoctor(config: QmConfig, configDir: string, envFile?: s
       step(`${app}: not created yet — secret checks run after the first \`qm up\``);
       continue;
     }
-    const declared = secretsForService(config, workload, pluginNames);
+    if (discovered.plugins.some((plugin) => plugin.name === workload && plugin.coreAccess === false)) {
+      for (const name of ["CORE_API_URL", "CORE_SIGNING_SECRET"]) {
+        if (existing.has(name)) failures.push(`${app}: unexpected ${name} on a coreless plugin`);
+      }
+    }
+    const declared = secretsForService(config, workload, corePluginNames);
     const required = new Set([
       ...declared
         .filter((secret) => secret.required)
-        .flatMap((secret) => runtimeSecretNames(workload, secret, pluginNames)),
+        .flatMap((secret) => runtimeSecretNames(workload, secret, corePluginNames)),
       ...flyProviderSecrets(config, workload),
     ]);
     const missing = [...required].filter((name) => !existing.has(name));
     if (missing.length) failures.push(`${app}: missing ${missing.join(", ")}`);
     else step(`${app} required secrets: ok`);
     for (const secret of declared.filter((item) => !item.required)) {
-      for (const name of runtimeSecretNames(workload, secret, pluginNames)) {
+      for (const name of runtimeSecretNames(workload, secret, corePluginNames)) {
         if (existing.has(name)) step(`${app} optional secret ${name}: configured`);
         else warn(`${app} optional secret ${name}: not configured`);
       }
@@ -1461,7 +1477,8 @@ export async function flyDoctor(config: QmConfig, configDir: string, envFile?: s
   if (failures.length) throw new CliError(`doctor failed:\n${failures.map((failure) => `  - ${failure}`).join("\n")}`);
   const localSecrets = localDoctorSecrets(configDir, envFile);
   verifyLocalFlyTokens(config, localSecrets);
-  await doctorCommon(config, localSecrets, { configDir });
+  note("Live credential checks use local values; Fly does not expose stored secret values.");
+  await doctorCommon(config, localSecrets, { configDir, allowMissingValues: true });
 }
 
 export function verifyLocalFlyTokens(config: QmConfig, secrets: ReadonlyMap<string, string>): void {
@@ -1483,11 +1500,13 @@ export function verifyLocalFlyTokens(config: QmConfig, secrets: ReadonlyMap<stri
     }
     step(`${name}: live authorization ok`);
   };
-  if (config.sandbox?.app) {
-    verify("FLY_SANDBOX_API_TOKEN", ["machine", "list", "-a", config.sandbox.app, "--json"], config.sandbox.app);
-  }
-  if (config.flyOrg && config.env.core?.DEPLOY_PROVIDER === "fly") {
-    verify("FLY_DEPLOY_API_TOKEN", ["apps", "list", "-o", config.flyOrg, "--json"], `organization ${config.flyOrg}`);
+  if (config.env.core?.DEPLOY_PROVIDER === "fly") {
+    const sharedApp = config.env.core.FLY_DEPLOY_SHARED_APP_NAME?.trim();
+    if (sharedApp) {
+      verify("FLY_DEPLOY_API_TOKEN", ["machines", "list", "-a", sharedApp, "--json"], `application ${sharedApp}`);
+    } else if (config.flyOrg) {
+      verify("FLY_DEPLOY_API_TOKEN", ["apps", "list", "-o", config.flyOrg, "--json"], `organization ${config.flyOrg}`);
+    }
   }
 }
 
@@ -1554,7 +1573,7 @@ export async function flyCheckLive(
     if (firstParty.has(workload)) {
       const configured = config.imageOverrides[workload as ServiceName];
       const packaged = configured ? undefined : manifestRef(workload as ServiceName);
-      const expected = configured ?? (packaged?.includes("registry.invalid") ? undefined : packaged);
+      const expected = configured ?? (packaged && isPlaceholderRef(packaged) ? undefined : packaged);
       const expectedDigest = expected?.match(/@(?<digest>sha256:[a-f0-9]{64})$/)?.groups?.["digest"];
       let imageDetails: FlyImageDetail[] = [];
       if (expectedDigest && machines.some((machine) => !machine.config?.image?.includes("@sha256:"))) {
@@ -1602,7 +1621,6 @@ export async function flyCheckLive(
             ctx.flyOrg,
             ctx.orgId,
             config.publicUrl,
-            config.services.includes("portal"),
             ctx.region,
             plugin!,
             brandEnvOf(config),
@@ -1691,10 +1709,13 @@ export async function flyCheckLive(
 }
 
 export async function flySecretsPush(config: QmConfig, configDir: string, envFile?: string): Promise<void> {
+  validatedSecrets(config);
   const path = resolve(envFile ?? join(configDir, ".env"));
   const values = existsSync(path) ? readEnvFile(path) : new Map<string, string>();
   const prefix = appPrefixOf(config);
-  const pluginNames = discoverPlugins(configDir, config).plugins.map((plugin) => plugin.name);
+  const plugins = discoverPlugins(configDir, config).plugins;
+  const pluginNames = plugins.map((plugin) => plugin.name);
+  const corePluginNames = plugins.filter((plugin) => plugin.coreAccess !== false).map((plugin) => plugin.name);
   const operatorSecrets = computedSecrets(config).filter((item) => item.managedBy === "operator");
   for (const secret of operatorSecrets) {
     const supplied = deploymentSecretValue(secret.name, values.get(secret.name));
@@ -1709,6 +1730,7 @@ export async function flySecretsPush(config: QmConfig, configDir: string, envFil
   for (const plugin of pluginNames) ensureApp(`${prefix}-${plugin}`, ctx.flyOrg, ctx.orgId, ctx.appPrefix);
   unsetDisabledSecurityScreenToken(config, prefix);
   unsetDisabledFlyPublisherToken(config, prefix);
+  unsetCorelessPluginCoreSecrets(plugins, prefix);
   const stagedApps = new Set<string>();
   for (const secret of operatorSecrets) {
     const supplied = deploymentSecretValue(secret.name, values.get(secret.name));
@@ -1721,7 +1743,7 @@ export async function flySecretsPush(config: QmConfig, configDir: string, envFil
       throw new CliError(`required secret ${secret.name} is missing, a placeholder, or too short`);
     }
     const destinations = new Map<string, Set<string>>();
-    for (const [workload, names] of secretDestinations(secret, pluginNames)) {
+    for (const [workload, names] of secretDestinations(secret, corePluginNames)) {
       destinations.set(`${prefix}-${workload}`, names);
     }
     for (const [app, names] of destinations) {

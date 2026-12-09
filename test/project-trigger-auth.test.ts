@@ -12,8 +12,13 @@ import type { CapabilityClaims } from "../src/auth/capability-token.ts";
 import { signRequest } from "../src/auth/source-auth.ts";
 import { createControlService } from "../src/api/control-service.ts";
 import { createServer } from "../src/api/server.ts";
-import { buildApp } from "../src/wiring.ts";
+import { buildApp, testCore } from "./support/build-app.ts";
 import { testConfig } from "./support/test-config.ts";
+import { testTenant } from "./support/test-tenant.ts";
+import { runNowSettled } from "./support/settle.ts";
+import { createPostgresReplayDedupe } from "../src/auth/replay-dedupe.ts";
+import { testDatabaseUrl } from "./support/test-database.ts";
+import { personalScope } from "../src/types.ts";
 
 const SECRET = "project-trigger-secret".repeat(3);
 
@@ -32,7 +37,13 @@ function signed(method: string, path: string, body = ""): Record<string, string>
 }
 
 function claims(actorId: string): CapabilityClaims {
-  return { actorId, scopeId: `personal:${actorId}`, exp: Date.now() + 60_000 };
+  return {
+    actorId,
+    scopeId: personalScope(actorId),
+    audienceScopeId: personalScope(actorId),
+    internalAudience: true,
+    exp: Date.now() + 60_000,
+  };
 }
 
 async function token(actorId: string, scopeId: CapabilityClaims["scopeId"], scopeVersion?: string): Promise<string> {
@@ -40,6 +51,8 @@ async function token(actorId: string, scopeId: CapabilityClaims["scopeId"], scop
     {
       actorId,
       scopeId,
+      audienceScopeId: scopeId,
+      internalAudience: true,
       ...(scopeVersion ? { scopeVersion } : {}),
       aud: CONTROL_PLANE_AUD,
       exp: Date.now() + CAPABILITY_TTL_MS,
@@ -69,11 +82,6 @@ test("Project trigger access follows current membership while Slack-group owner 
     createdBy: "member",
     action: "project secret",
     schedule: { everyMs: 60_000 },
-    runAs: "scopeShared",
-    members: [
-      { id: "owner", type: "internal" },
-      { id: "member", type: "internal" },
-    ],
   });
   const slackScope = "group:G-slack" as const;
   const slackCron = await built.app.createCron({
@@ -90,10 +98,31 @@ test("Project trigger access follows current membership while Slack-group owner 
     action: "public task",
     schedule: { everyMs: 60_000 },
   });
-  const control = createControlService(built.app, built.scheduler);
-  assert.ok((await control.listCrons(claims("owner"))).crons.some((cron) => cron.id === projectCron.id));
+  const projectWebhook = await built.app.createWebhook({
+    ownerScopeId: project.scopeId,
+    owner: "member",
+    createdBy: "member",
+    action: "project hook",
+    verification: { scheme: "github", secret: "project-hook-secret" },
+  });
+  const slackWebhook = await built.app.createWebhook({
+    ownerScopeId: slackScope,
+    owner: "member",
+    createdBy: "member",
+    action: "slack hook",
+    verification: { scheme: "github", secret: "slack-hook-secret" },
+  });
 
-  const server = createServer(built.app, { signingSecret: SECRET, scheduler: built.scheduler });
+  const control = createControlService(built.app, built.scheduler);
+  assert.ok((await control.listCrons(claims("member"), testTenant)).crons.some((cron) => cron.id === projectCron.id));
+  assert.ok((await control.listCrons(claims("owner"), testTenant)).visible.some((cron) => cron.id === projectCron.id));
+  assert.ok((await control.listWebhooks(claims("owner"))).some((webhook) => webhook.id === projectWebhook.id));
+
+  const server = createServer(built.app, {
+    ...testCore(built),
+    replayDedupe: createPostgresReplayDedupe(testDatabaseUrl()),
+    signingSecret: SECRET,
+  });
   const base = await listen(server);
   t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
   const currentVersion = await built.projects.version(project.scopeId.slice("group:".length));
@@ -115,12 +144,8 @@ test("Project trigger access follows current membership while Slack-group owner 
 
   assert.equal((await built.app.removeProjectMember(project.id, "owner", "member")).status, "ok");
 
-  await built.scheduler.runNow(projectCron.id);
-  assert.equal(
-    (await built.crons.get(projectCron.id))?.enabled,
-    false,
-    "a scopeShared Project cron disables when its owner leaves",
-  );
+  await runNowSettled(built.scheduler, projectCron.id);
+  assert.equal(await built.crons.get(projectCron.id), null, "a Project cron is deleted once its owner leaves");
 
   assert.equal((await fetch(`${base}/v1/soul`, { headers: { "x-agent-capability": projectToken } })).status, 403);
   assert.equal(
@@ -145,13 +170,18 @@ test("Project trigger access follows current membership while Slack-group owner 
   assert.ok(!listedCrons.visible.some((cron) => cron.id === projectCron.id));
   assert.ok(listedCrons.owned.some((cron) => cron.id === slackCron.id));
 
-  const controlledCrons = await control.listCrons(claims("member"));
+  const controlledCrons = await control.listCrons(claims("member"), testTenant);
   assert.ok(!controlledCrons.crons.some((cron) => cron.id === projectCron.id));
   assert.ok(!controlledCrons.visible.some((cron) => cron.id === projectCron.id));
   assert.ok(controlledCrons.crons.some((cron) => cron.id === slackCron.id));
   assert.equal((await control.getCron(projectCron.id, claims("member"))).ok, false);
   assert.equal((await control.patchCron(projectCron.id, { title: "hijack" }, claims("member"))).ok, false);
   assert.equal((await control.getCron(slackCron.id, claims("member"))).ok, true);
+
+  const controlledWebhooks = await control.listWebhooks(claims("member"));
+  assert.ok(!controlledWebhooks.some((webhook) => webhook.id === projectWebhook.id));
+  assert.ok(controlledWebhooks.some((webhook) => webhook.id === slackWebhook.id));
+  assert.equal((await control.disableWebhook(projectWebhook.id, claims("member"))).ok, false);
 
   const cronListPath = "/v1/crons?viewer=member";
   const cronList = await fetch(`${base}${cronListPath}`, { headers: signed("GET", cronListPath) });
@@ -183,4 +213,31 @@ test("Project trigger access follows current membership while Slack-group owner 
   assert.equal((await fetch(`${base}${publicGetPath}`, { headers: signed("GET", publicGetPath) })).status, 200);
   const publicRunsPath = `/v1/crons/${publicCron.id}/runs?principalId=member`;
   assert.equal((await fetch(`${base}${publicRunsPath}`, { headers: signed("GET", publicRunsPath) })).status, 404);
+
+  const webhookListPath = "/v1/webhooks?viewer=member";
+  const webhookList = await fetch(`${base}${webhookListPath}`, { headers: signed("GET", webhookListPath) });
+  const webhookBody = (await webhookList.json()) as { webhooks: Array<{ id: string }> };
+  assert.ok(!webhookBody.webhooks.some((webhook) => webhook.id === projectWebhook.id));
+  assert.ok(webhookBody.webhooks.some((webhook) => webhook.id === slackWebhook.id));
+
+  const projectDisablePath = `/v1/webhooks/${projectWebhook.id}/disable?principalId=member`;
+  assert.equal(
+    (
+      await fetch(`${base}${projectDisablePath}`, {
+        method: "POST",
+        headers: signed("POST", projectDisablePath),
+      })
+    ).status,
+    404,
+  );
+  const slackDisablePath = `/v1/webhooks/${slackWebhook.id}/disable?principalId=member`;
+  assert.equal(
+    (
+      await fetch(`${base}${slackDisablePath}`, {
+        method: "POST",
+        headers: signed("POST", slackDisablePath),
+      })
+    ).status,
+    200,
+  );
 });

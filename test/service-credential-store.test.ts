@@ -2,17 +2,19 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { scopeId } from "../src/types.ts";
 import { createKeychain, isValidCredentialSlug, type KeychainCredential } from "../src/credentials/keychain.ts";
-import { createMemoryMap, type DurableMap } from "../src/persistence/durable-map.ts";
+import { type DurableMap } from "../src/persistence/durable-map.ts";
 import { deriveConnectorKey } from "../src/connectors/connector-client-store.ts";
+import { testAdvisoryLock, testMap } from "./support/test-database.ts";
 
 const ORG = scopeId("org", "default-org");
 const KEY = deriveConnectorKey("test-connector-key-aaaaaaaaaaaaaaaa");
 
 function store(opts: { creds?: DurableMap<KeychainCredential> } = {}) {
   return createKeychain({
-    creds: opts.creds ?? createMemoryMap<KeychainCredential>(),
-    grants: createMemoryMap(),
-    asks: createMemoryMap(),
+    lock: testAdvisoryLock(),
+    creds: opts.creds ?? testMap<KeychainCredential>(),
+    grants: testMap(),
+    asks: testMap(),
     key: KEY,
   });
 }
@@ -24,7 +26,7 @@ test("set → list projects WITHOUT the secret; getSecret decrypts it", async ()
     name: "X firehose",
     secret: "super-secret-bearer",
     host: "api.x.com",
-    injection: { header: "Authorization", scheme: "Bearer " },
+    injection: { header: "Authorization", scheme: "Bearer ", actor: true },
     allowedMethods: ["get"],
     allowedPathPrefixes: ["/2/tweets/search/"],
     updatedBy: "admin-alice",
@@ -44,6 +46,8 @@ test("set → list projects WITHOUT the secret; getSecret decrypts it", async ()
   const dec = await cfg.getServiceCredentialSecret(ORG, "x-firehose");
   assert.equal(dec?.secret, "super-secret-bearer");
   assert.equal(dec?.host, "api.x.com");
+  assert.equal(dec?.injection?.actor, true);
+  assert.equal(pub.injection?.actor, true);
   assert.deepEqual(dec?.allowedPathPrefixes, ["/2/tweets/search/"]);
 });
 
@@ -79,7 +83,7 @@ test("an explicit new secret REPLACES the stored one", async () => {
 });
 
 test("conditional credential updates and deletes are atomic across store instances", async () => {
-  const creds = createMemoryMap<KeychainCredential>();
+  const creds = testMap<KeychainCredential>();
   const left = store({ creds });
   const right = store({ creds });
   await left.setServiceCredential(ORG, { slug: "k", name: "K", secret: "old", host: "h.example" });
@@ -267,4 +271,19 @@ test("env delivery validates its envKey; broker refuses one", async () => {
     () => cfg.setServiceCredential(ORG, { slug: "x", name: "X", envKey: "X_KEY", secret: "s", host: "api.x.com" }),
     /must not carry an envKey/,
   );
+});
+
+test("a service credential is available to published apps by default; the switch persists and reads back through both views", async () => {
+  const cfg = store();
+  await cfg.setServiceCredential(ORG, { slug: "acme-data", name: "Acme data", secret: "s", host: "api.example" });
+  assert.equal((await cfg.listServiceCredentials(ORG))[0]!.deployments, true);
+  assert.equal((await cfg.getServiceCredentialSecret(ORG, "acme-data"))!.deployments, true);
+  await cfg.setServiceCredential(ORG, {
+    slug: "acme-data",
+    name: "Acme data",
+    host: "api.example",
+    deployments: false,
+  });
+  assert.equal((await cfg.listServiceCredentials(ORG))[0]!.deployments, false);
+  assert.equal((await cfg.getServiceCredentialSecret(ORG, "acme-data"))!.deployments, false);
 });

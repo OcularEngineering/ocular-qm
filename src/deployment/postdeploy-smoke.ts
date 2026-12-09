@@ -1,11 +1,13 @@
-import { resolvePgCaTrust } from "../persistence/pg-pool.ts";
+import { pgConnectionOptions, resolvePgCaTrust } from "../persistence/pg-pool.ts";
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { PORTAL_IDENTITY_HEADER } from "../auth/portal-identity.ts";
 import { mintSignedPayload } from "../auth/signed-token.ts";
-import { signedRequestHeaders } from "../auth/source-auth-sign.ts";
+import { signedRequestHeaders } from "../../plugins/chassis/src/source-auth-sign.ts";
 import { loadConfig, type Config } from "../config.ts";
 import { errMessage } from "../util/errors.ts";
+import { sleep } from "../util/async.ts";
+import { trimTrailingSlashes } from "../util/text.ts";
 
 export const PARALLEL_EXCEPTION_QUERY = `
   SELECT n.nspname AS schema_name, p.proname AS function_name
@@ -40,15 +42,16 @@ export function firstAdminPrincipal(raw: string | undefined): string {
 
 type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
-export function deployedHealthUrls(flyAppName: string | undefined, publicWebUrl: string | undefined): string[] {
-  if (!flyAppName?.endsWith("-core")) throw new Error("postdeploy smoke requires FLY_APP_NAME ending in -core");
+export function deployedHealthUrls(
+  port: number,
+  publicPort: number | undefined,
+  publicWebUrl: string | undefined,
+): string[] {
+  if (publicPort === undefined) throw new Error("postdeploy smoke requires PUBLIC_PORT, core's public front door");
   if (!publicWebUrl) throw new Error("postdeploy smoke requires PUBLIC_WEB_URL");
-  const prefix = flyAppName.slice(0, -"-core".length);
   return [
-    "http://127.0.0.1:8080/healthz",
-    `http://${prefix}-admin.internal:8080/healthz`,
-    `http://${prefix}-web-ui.flycast/healthz`,
-    `http://${prefix}-portal.internal:8080/healthz`,
+    `http://127.0.0.1:${port}/healthz`,
+    `http://127.0.0.1:${publicPort}/healthz`,
     new URL("/healthz", publicWebUrl).toString(),
   ];
 }
@@ -68,7 +71,7 @@ export async function checkSlackCredentials(
 ): Promise<void> {
   if (!botToken) throw new Error("postdeploy smoke requires SLACK_BOT_TOKEN");
   if (!appToken) throw new Error("postdeploy smoke requires SLACK_APP_TOKEN");
-  const root = (apiUrl ?? "https://slack.com").replace(/\/+$/, "");
+  const root = trimTrailingSlashes(apiUrl ?? "https://slack.com");
   const base = root.endsWith("/api") ? `${root}/` : `${root}/api/`;
   for (const [method, token] of [
     ["auth.test", botToken],
@@ -89,21 +92,23 @@ export async function checkSlackCredentials(
 }
 
 export async function stagingApiHeaders(
-  orgId: string,
   principalId: string,
   sourceSecret: string,
   portalIdentitySecret: string,
+  method: string,
   path: string,
+  body = "",
+  base: Record<string, string> = {},
   nowMs = Date.now(),
 ): Promise<Record<string, string>> {
   const portalIdentity = await mintSignedPayload({ p: principalId, exp: nowMs + 60_000 }, portalIdentitySecret);
   return signedRequestHeaders(
     sourceSecret,
-    "GET",
+    method,
     path,
-    "",
+    body,
     {
-      "x-admin-actor": `${principalId}@${orgId}`,
+      ...base,
       [PORTAL_IDENTITY_HEADER]: portalIdentity,
     },
     Math.floor(nowMs / 1000),
@@ -116,22 +121,39 @@ export async function checkLiveSession(
   config: LiveSessionConfig,
   baseUrl: string,
   fetchImpl: FetchLike = fetch,
+  timing: { now: () => number; sleep: (ms: number) => Promise<void>; timeout?: (ms: number) => AbortSignal } = {
+    now: Date.now,
+    sleep,
+  },
 ): Promise<void> {
   const { orgId, portalIdentitySecret, signingSecret: sourceSecret } = config;
   if (!orgId) throw new Error("live session smoke requires ORG_ID");
   if (!sourceSecret) throw new Error("live session smoke requires CORE_SIGNING_SECRET");
   if (!portalIdentitySecret) throw new Error("live session smoke requires PORTAL_IDENTITY_SECRET");
   const principalId = firstAdminPrincipal(config.adminGrants);
-  const root = baseUrl.replace(/\/+$/, "");
-  const request = async (method: "GET" | "POST", path: string, body?: unknown, admin = false): Promise<unknown> => {
+  const root = trimTrailingSlashes(baseUrl);
+  const request = async (
+    method: "GET" | "POST",
+    path: string,
+    body?: unknown,
+    admin = false,
+    signal?: AbortSignal,
+  ): Promise<unknown> => {
     const raw = body === undefined ? "" : JSON.stringify(body);
-    const headers = admin
-      ? await stagingApiHeaders(orgId, principalId, sourceSecret, portalIdentitySecret, path)
-      : signedRequestHeaders(sourceSecret, method, path, raw);
+    const headers = await stagingApiHeaders(
+      principalId,
+      sourceSecret,
+      portalIdentitySecret,
+      method,
+      path,
+      raw,
+      admin ? { "x-admin-actor": `${principalId}@${orgId}` } : {},
+    );
     const response = await fetchImpl(`${root}${path}`, {
       method,
       headers: { ...headers, ...(raw ? { "content-type": "application/json" } : {}) },
       ...(raw ? { body: raw } : {}),
+      ...(signal ? { signal } : {}),
     });
     const text = await response.text();
     if (!response.ok)
@@ -165,14 +187,22 @@ export async function checkLiveSession(
     if (turn.reply?.trim() !== expectedReply) throw new Error("live session received an unexpected model reply");
 
     const sessionPath = `/v1/sessions/${encodeURIComponent(turn.sessionId)}?viewer=${encodeURIComponent(principalId)}&tailTurns=1`;
-    const persisted = (await request("GET", sessionPath)) as {
+    const titleDeadline = timing.now() + 60_000;
+    const titleSignal = (timing.timeout ?? AbortSignal.timeout)(60_000);
+    let persisted = (await request("GET", sessionPath, undefined, false, titleSignal)) as {
       session?: { title?: string | null };
-      entries?: Array<{ type?: string }>;
+      items?: Array<{ kind?: string; variant?: string | null }>;
     };
-    if (!persisted.session?.title?.trim()) throw new Error("live session has no generated title");
-    if (!persisted.entries?.some((entry) => entry.type === "user"))
+    while (!persisted.session?.title?.trim() && timing.now() < titleDeadline && !titleSignal.aborted) {
+      await timing.sleep(Math.min(500, titleDeadline - timing.now()));
+      if (timing.now() >= titleDeadline || titleSignal.aborted) break;
+      persisted = (await request("GET", sessionPath, undefined, false, titleSignal)) as typeof persisted;
+    }
+    if (timing.now() >= titleDeadline || titleSignal.aborted || !persisted.session?.title?.trim())
+      throw new Error("live session has no generated title");
+    if (!persisted.items?.some((item) => item.kind === "UserMessage"))
       throw new Error("live session has no persisted user turn");
-    if (!persisted.entries.some((entry) => entry.type === "assistant")) {
+    if (!persisted.items.some((item) => item.kind === "AgentMessage" && !item.variant)) {
       throw new Error("live session has no persisted assistant turn");
     }
 
@@ -226,7 +256,9 @@ async function checkApi(
 ): Promise<void> {
   const path = `/v1/admin/sessions?scope=${encodeURIComponent(`org:${orgId}`)}&limit=5&_smoke=${randomUUID()}`;
   const response = await fetch(`http://127.0.0.1:${port}${path}`, {
-    headers: await stagingApiHeaders(orgId, principalId, sourceSecret, portalIdentitySecret, path),
+    headers: await stagingApiHeaders(principalId, sourceSecret, portalIdentitySecret, "GET", path, "", {
+      "x-admin-actor": `${principalId}@${orgId}`,
+    }),
   });
   const body = await response.text();
   if (!response.ok) throw new Error(`staging session API returned ${response.status}: ${body.slice(0, 500)}`);
@@ -240,29 +272,27 @@ type PostdeployConfig = Pick<
   | "databaseUrl"
   | "databaseCaCert"
   | "databaseCaCertFile"
-  | "flyAppName"
   | "orgId"
   | "port"
   | "portalIdentitySecret"
+  | "publicPort"
   | "publicWebUrl"
   | "signingSecret"
   | "slack"
 >;
 
-async function runPostdeploySmoke(config: PostdeployConfig): Promise<void> {
-  const { databaseUrl, orgId, portalIdentitySecret, signingSecret: sourceSecret } = config;
+async function checkDatabase(config: PostdeployConfig): Promise<void> {
+  const { databaseUrl } = config;
   if (!databaseUrl) throw new Error("postdeploy smoke requires DATABASE_URL");
-  if (!orgId) throw new Error("postdeploy smoke requires ORG_ID");
-  if (!sourceSecret) throw new Error("postdeploy smoke requires CORE_SIGNING_SECRET");
-  if (!portalIdentitySecret) throw new Error("postdeploy smoke requires PORTAL_IDENTITY_SECRET");
-
   const pg = (await import("pg")).default;
   const client = new pg.Client({
-    connectionString: databaseUrl,
-    ...resolvePgCaTrust({
-      ...(config.databaseCaCert ? { cert: config.databaseCaCert } : {}),
-      ...(config.databaseCaCertFile ? { certFile: config.databaseCaCertFile } : {}),
-    }),
+    ...pgConnectionOptions(
+      databaseUrl,
+      resolvePgCaTrust({ cert: config.databaseCaCert, certFile: config.databaseCaCertFile }).ssl?.ca,
+    ),
+    connectionTimeoutMillis: 30_000,
+    query_timeout: 30_000,
+    statement_timeout: 30_000,
   });
   await client.connect();
   try {
@@ -275,6 +305,15 @@ async function runPostdeploySmoke(config: PostdeployConfig): Promise<void> {
   } finally {
     await client.end();
   }
+}
+
+async function runPostdeploySmoke(config: PostdeployConfig): Promise<void> {
+  const { orgId, portalIdentitySecret, signingSecret: sourceSecret } = config;
+  if (!orgId) throw new Error("postdeploy smoke requires ORG_ID");
+  if (!sourceSecret) throw new Error("postdeploy smoke requires CORE_SIGNING_SECRET");
+  if (!portalIdentitySecret) throw new Error("postdeploy smoke requires PORTAL_IDENTITY_SECRET");
+
+  await checkDatabase(config);
 
   await checkApi(
     orgId,
@@ -283,16 +322,26 @@ async function runPostdeploySmoke(config: PostdeployConfig): Promise<void> {
     portalIdentitySecret,
     String(config.port),
   );
-  await checkDeployedHealth(deployedHealthUrls(config.flyAppName, config.publicWebUrl));
+  await checkDeployedHealth(deployedHealthUrls(config.port, config.publicPort, config.publicWebUrl));
   await checkSlackCredentials(config.slack?.botToken, config.slack?.appToken, config.slack?.apiUrl);
   console.log("deployed staging database, API, services, public route, and Slack smoke passed");
+}
+
+export async function runSessionSmoke(config: PostdeployConfig, baseUrl: string): Promise<void> {
+  await checkLiveSession(config, baseUrl, (input, init) => {
+    const timeout = AbortSignal.timeout(
+      init?.method === "POST" && new URL(String(input)).pathname === "/v1/turns" ? 300_000 : 30_000,
+    );
+    return fetch(input, { ...init, signal: init?.signal ? AbortSignal.any([timeout, init.signal]) : timeout });
+  });
+  if (config.databaseUrl) await checkDatabase(config);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const config = loadConfig();
   if (process.argv[2] === "session") {
-    await checkLiveSession(config, process.argv[3] ?? `http://127.0.0.1:${config.port}`);
-    console.log("live session smoke passed");
+    await runSessionSmoke(config, process.argv[3] ?? `http://127.0.0.1:${config.port}`);
+    console.log("database and live session smoke passed");
   } else {
     await runPostdeploySmoke(config);
   }

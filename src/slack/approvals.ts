@@ -1,48 +1,53 @@
-import { swallowAs } from "../util/errors.ts";
-import { randomUUID } from "node:crypto";
+import { isSubagentThreadRef } from "../sessions/session-syscalls.ts";
+import { samePerson } from "../directory/person.ts";
+import { automationDestination } from "../core/turn-origin.ts";
+import { errMessage, swallowAs } from "../util/errors.ts";
+import { repliesOffSlack, turnFailureText } from "../surfaces/turn-flow.ts";
+import type { WornPersona } from "../types.ts";
+import { slackSectionBlocks } from "./mrkdwn.ts";
 import {
-  type ActorAssertion,
-  type AgentRequestActionId,
-  type AgentRequestDirective,
-  type ApprovalActionId,
   type StoredApproval,
-  agentRequestMessage,
-  approvalCardDestination,
+  approvalDecisionMessage,
   approvalMessage,
-  botIdentityArgs,
+  batchPostMessageArgs,
   clip,
   createApprovalRegistry,
   createThreadTracker,
-  dmThreadRef,
-  encodeDeliveryTarget,
-  inlineCode,
-  isBoundaryRefusal,
   recoveredApprovalContext,
   resolveReactionTargets,
-  slackReplyArgs,
-  stripAckPrefix,
+  slackPersonaReplyArgs,
   toSlackMrkdwn,
   uploadAttachments,
   uploadFailureNote,
 } from "./lib.ts";
-import { resolveAgentRequestTarget } from "./approval-context.ts";
+import {
+  APPROVAL_ACTION_IDS,
+  APPROVAL_EXPIRED,
+  APPROVAL_REQUESTER_ONLY,
+  AWAITING_APPROVAL,
+  type ApprovalDecisionRecord,
+  approvalDecision,
+} from "../surfaces/approval-cards.ts";
+import { stripAckPrefix } from "../core/orchestrator/turn-helpers.ts";
+import { parseBlockAction, parseInteractionBody } from "./payloads.ts";
 import type { SlackCoreClient } from "../api/slack-core-client.ts";
 import type { TurnResult } from "../types.ts";
-import type { CoreBridge, CoreTurnBody } from "./core-bridge.ts";
-import type { BotIdentity, Directory } from "./directory.ts";
-import {
-  type SlackConversationKind,
-  applyAndLogReactions,
-  channelAgentLabel,
-  cleanAgentReplyForSlack,
-  conversationPlaceLabel,
-  personalAgentLabel,
-  tryUpdateSlackMessage,
-  updateSlackMessage,
-} from "./messaging.ts";
+import { userFacingFailureClause } from "../core/failure-copy.ts";
+import type { CoreTurnBody, TurnFlow } from "../surfaces/turn-flow.ts";
+import type { Directory } from "./directory.ts";
+import { applyAndLogReactions, cleanAgentReplyForSlack, updateSlackMessage } from "./messaging.ts";
+
+const RESULTS_RETURN = "Results will return to the original conversation.";
+
+interface ActionArgs {
+  ack: () => Promise<void>;
+  body: unknown;
+  action: unknown;
+  client: any;
+}
 
 interface SlackApprovalContext {
-  requesterId: string;
+  requesterId: string | undefined;
   channel: string;
   replyThreadTs?: string;
   triggerTs?: string;
@@ -52,42 +57,13 @@ interface SlackApprovalContext {
   reason: string;
   purpose?: string;
   summary?: string;
+  kind?: "approval" | "input";
+  grantModes?: { session: boolean; always: boolean };
   turn: Omit<CoreTurnBody, "approval">;
   allowedTs?: Set<string>;
   slackIdsByPrincipal?: ReadonlyMap<string, string>;
-  agentRequest?: SlackAgentRequestContext;
   ackedFirstBlock?: string;
   recovered?: boolean;
-}
-
-interface SlackAgentRequestContext {
-  requesterId: string;
-  targetUserId: string;
-  targetDisplayName?: string;
-  originChannel: string;
-  originConversationKind?: SlackConversationKind;
-  originThreadTs?: string;
-  originThreadOnly: boolean;
-  originChannelName?: string;
-  originStatusTs?: string;
-  dmChannel: string;
-  dmMessageTs?: string;
-  task: string;
-  originAgentLabel: string;
-  targetAgentLabel: string;
-}
-
-type ApprovalScope = "once" | "session" | "always";
-
-function approvalScope(actionId: ApprovalActionId): ApprovalScope | "deny" {
-  if (actionId === "hilo_allow_once") return "once";
-  if (actionId === "hilo_allow_session") return "session";
-  if (actionId === "hilo_allow_always") return "always";
-  return "deny";
-}
-
-function agentRequestAction(actionId: AgentRequestActionId): "run" | "deny" {
-  return actionId === "agent_request_run" ? "run" : "deny";
 }
 
 export interface Approvals {
@@ -95,40 +71,49 @@ export interface Approvals {
     approvals: NonNullable<TurnResult["pendingApprovals"]>,
     ctx: Omit<SlackApprovalContext, "command" | "reason">,
   ): void;
-  postApprovalButtons(
-    client: any,
-    ctx: Omit<SlackApprovalContext, "command" | "reason" | "approvalChannel">,
-    approvals: NonNullable<TurnResult["pendingApprovals"]>,
-  ): Promise<void>;
-  postAgentRequests(
-    client: any,
-    ctx: {
-      requesterId: string;
-      channel: string;
-      replyThreadTs?: string;
-      threadOnly: boolean;
-      kind: SlackConversationKind;
-      channelName?: string;
-      audience: ActorAssertion[];
-      slackIdsByPrincipal?: ReadonlyMap<string, string>;
-    },
-    requests: readonly AgentRequestDirective[],
-  ): Promise<void>;
   registerActions(app: { action(pattern: RegExp, handler: (args: any) => Promise<void>): void }): void;
 }
 
 export function createApprovals(deps: {
+  personaId?: string;
+  externalAccess?: boolean;
   core: SlackCoreClient;
-  bridge: CoreBridge;
+  flow: TurnFlow;
   directory: Directory;
   threads: ReturnType<typeof createThreadTracker>;
-  ids: BotIdentity;
+  chatWebUrl?: string;
 }): Approvals {
-  const { core, bridge, directory, threads, ids } = deps;
-  const { callCore, fetchBlobFromCore, fetchFileArtifactFromCore } = bridge;
+  const { core, flow, directory, threads } = deps;
+
+  interface TurnOutcome {
+    result: TurnResult;
+    runId?: string;
+  }
+
+  async function runTurn(
+    body: CoreTurnBody,
+    hooks: { onQueued?: (runId: string) => void; deferDeliveryAck?: boolean } = {},
+  ): Promise<TurnOutcome> {
+    if (deps.externalAccess && body.conversation.kind !== "dm")
+      throw new Error("Continue this request privately instead of resuming a shared approval.");
+    let runId: string | undefined;
+    const result = await flow.callCore(body, {
+      ...hooks,
+      onQueued: (id) => {
+        runId = id;
+        hooks.onQueued?.(id);
+      },
+    });
+    return { result, ...(runId ? { runId } : {}) };
+  }
+
+  function ackConveyedQuarantine({ result, runId }: TurnOutcome): void {
+    if (runId && result.status === "refused" && result.refusalKind === "security_quarantine") {
+      flow.ackRunDelivery(runId);
+    }
+  }
 
   const pendingSlackApprovals = createApprovalRegistry<SlackApprovalContext>();
-  const pendingSlackAgentRequests = new Map<string, SlackAgentRequestContext>();
 
   function rememberSlackApprovals(
     approvals: NonNullable<TurnResult["pendingApprovals"]>,
@@ -141,42 +126,9 @@ export function createApprovals(deps: {
         reason: approval.reason,
         ...(approval.purpose ? { purpose: approval.purpose } : {}),
         ...(approval.summary ? { summary: approval.summary } : {}),
+        ...(approval.kind ? { kind: approval.kind } : {}),
+        ...(approval.grantModes ? { grantModes: approval.grantModes } : {}),
       });
-    }
-  }
-
-  async function resolveApprovalCardChannel(
-    client: any,
-    ctx: { channel: string; requesterId: string; threadOnly: boolean },
-  ): Promise<{ approvalChannel: string; toDm: boolean; channelPointer: string }> {
-    const { toDm, channelPointer } = approvalCardDestination(ctx.threadOnly);
-    if (!toDm) return { approvalChannel: ctx.channel, toDm: false, channelPointer };
-    try {
-      const opened = await client.conversations.open({ users: ctx.requesterId });
-      const dm = String(opened?.channel?.id ?? "");
-      if (dm) return { approvalChannel: dm, toDm: true, channelPointer };
-    } catch (err) {
-      console.error("[slack-plugin] couldn't open approval DM:", (err as Error).message);
-    }
-    return { approvalChannel: ctx.channel, toDm: false, channelPointer: "" };
-  }
-
-  async function postApprovalButtons(
-    client: any,
-    ctx: Omit<SlackApprovalContext, "command" | "reason" | "approvalChannel">,
-    approvals: NonNullable<TurnResult["pendingApprovals"]>,
-  ): Promise<void> {
-    const { approvalChannel, toDm, channelPointer } = await resolveApprovalCardChannel(client, ctx);
-    rememberSlackApprovals(approvals, { ...ctx, approvalChannel });
-    const msg = approvalMessage(approvals);
-    await client.chat.postMessage({
-      ...slackReplyArgs(approvalChannel, msg.text, toDm ? undefined : ctx.replyThreadTs, { threadOnly: !toDm }),
-      blocks: msg.blocks,
-    });
-    if (toDm && channelPointer) {
-      await client.chat
-        .postMessage(slackReplyArgs(ctx.channel, channelPointer, ctx.replyThreadTs, { threadOnly: true }))
-        .catch(swallowAs("slack: post approval pointer", undefined));
     }
   }
 
@@ -188,385 +140,132 @@ export function createApprovals(deps: {
       if (!stored) return { state: "gone" };
       return { state: "found", stored: stored as StoredApproval };
     } catch (err) {
-      console.error("[slack-plugin] approval recovery fetch failed:", (err as Error).message);
+      console.error("[slack-plugin] approval recovery fetch failed:", errMessage(err));
       return { state: "unavailable" };
     }
   }
 
-  function agentRequestStatusText(
-    ctx: SlackAgentRequestContext,
-    state: "waiting" | "running" | "declined" | "failed",
-  ): string {
-    const arrow = `*${ctx.originAgentLabel} → ${ctx.targetAgentLabel}*`;
-    if (state === "waiting")
-      return `${arrow}\nWaiting for ${ctx.targetDisplayName ?? ctx.targetUserId} to approve running this in their personal setup.`;
-    if (state === "running") return `${arrow}\nApproved. Running with ${ctx.targetAgentLabel} now.`;
-    if (state === "declined")
-      return `${arrow}\n${ctx.targetDisplayName ?? ctx.targetUserId} declined the personal-agent handoff.`;
-    return `${arrow}\nThe personal-agent handoff could not be completed.`;
-  }
-
-  async function failAgentRequest(
+  async function postApprovalFollowup(
     client: any,
-    ctx: SlackAgentRequestContext,
-    reason: string,
-    dmMessageTs?: string,
+    ctx: SlackApprovalContext,
+    text: string,
+    persona?: WornPersona,
   ): Promise<void> {
-    const originText = `${agentRequestStatusText(ctx, "failed")}\n${reason}`;
-    if (!(await tryUpdateSlackMessage(client, ctx.originChannel, ctx.originStatusTs, originText))) {
-      await client.chat
-        .postMessage(
-          slackReplyArgs(ctx.originChannel, originText, ctx.originThreadTs, { threadOnly: ctx.originThreadOnly }),
-        )
-        .catch((err: Error) => console.error("[slack-plugin] couldn't post handoff failure:", err.message));
-    }
-    await tryUpdateSlackMessage(
-      client,
-      ctx.dmChannel,
-      dmMessageTs ?? ctx.dmMessageTs,
-      `I couldn't finish the handoff: ${reason}`,
-    );
-  }
-
-  async function completeAgentRequest(
-    client: any,
-    ctx: SlackAgentRequestContext,
-    result: TurnResult,
-    dmMessageTs?: string,
-  ): Promise<void> {
-    const { text: replyBody } = cleanAgentReplyForSlack(result.reply ?? "");
-    let bodyText = "Completed.";
-    if (replyBody) bodyText = toSlackMrkdwn(replyBody);
-    else if (result.attachments?.length) bodyText = "Completed; attached file(s) below.";
-    const posted = `*${ctx.targetAgentLabel} → ${ctx.originAgentLabel}*\n${bodyText}`;
-    if (!(await tryUpdateSlackMessage(client, ctx.originChannel, ctx.originStatusTs, posted))) {
-      await client.chat.postMessage(
-        slackReplyArgs(ctx.originChannel, posted, ctx.originThreadTs, {
-          threadOnly: ctx.originThreadOnly,
-          unfurlLinks: false,
-        }),
-      );
-    }
-    if (result.attachments?.length) {
-      try {
-        await uploadAttachments(
-          client,
-          ctx.originChannel,
-          ctx.originThreadTs,
-          result.attachments,
-          fetchBlobFromCore,
-          fetchFileArtifactFromCore,
-        );
-      } catch (err) {
-        console.error("[slack-plugin] file upload failed:", (err as Error).message);
-        await client.chat.postMessage(
-          slackReplyArgs(ctx.originChannel, uploadFailureNote(err), ctx.originThreadTs, {
-            threadOnly: ctx.originThreadOnly,
-          }),
-        );
-      }
-    }
-    await tryUpdateSlackMessage(
-      client,
-      ctx.dmChannel,
-      dmMessageTs ?? ctx.dmMessageTs,
-      `Posted the result from ${ctx.targetAgentLabel} back to ${ctx.originAgentLabel}.`,
-    );
-  }
-
-  async function askForAgentRequestCommandApproval(
-    client: any,
-    ctx: SlackAgentRequestContext,
-    turn: Omit<CoreTurnBody, "approval">,
-    approvals: NonNullable<TurnResult["pendingApprovals"]>,
-    opts: { approvalMessageTs?: string; handoffMessageTs?: string } = {},
-  ): Promise<void> {
-    if (!approvals.length) {
-      await failAgentRequest(
-        client,
-        ctx,
-        `${ctx.targetAgentLabel} asked for command approval but did not return an approval request.`,
-        opts.handoffMessageTs,
-      );
-      return;
-    }
-
-    rememberSlackApprovals(approvals, {
-      requesterId: ctx.targetUserId,
-      channel: ctx.dmChannel,
-      approvalChannel: ctx.dmChannel,
-      ...(ctx.dmMessageTs ? { triggerTs: ctx.dmMessageTs } : {}),
-      threadOnly: false,
-      turn,
-      agentRequest: ctx,
+    const args = slackPersonaReplyArgs(ctx.channel, text, ctx.replyThreadTs, {
+      threadOnly: ctx.threadOnly,
+      unfurlLinks: false,
+      persona,
+      appPersonaId: deps.personaId,
+      chatWebUrl: deps.chatWebUrl,
     });
-    const msg = approvalMessage(approvals);
-    if (opts.approvalMessageTs) {
-      await updateSlackMessage(client, ctx.dmChannel, opts.approvalMessageTs, msg.text, msg.blocks);
-    } else {
-      await client.chat.postMessage({ ...slackReplyArgs(ctx.dmChannel, msg.text, undefined), blocks: msg.blocks });
-    }
-    await tryUpdateSlackMessage(
-      client,
-      ctx.originChannel,
-      ctx.originStatusTs,
-      `${agentRequestStatusText(ctx, "running")}\nWaiting for ${ctx.targetDisplayName ?? ctx.targetUserId} to approve a command in their personal setup.`,
-    );
-    await tryUpdateSlackMessage(
-      client,
-      ctx.dmChannel,
-      opts.handoffMessageTs ?? ctx.dmMessageTs,
-      `This handoff needs command approval before ${ctx.targetAgentLabel} can finish.`,
-    );
-  }
-
-  async function handleAgentRequestResult(
-    client: any,
-    ctx: SlackAgentRequestContext,
-    turn: Omit<CoreTurnBody, "approval">,
-    result: TurnResult,
-    opts: { approvalMessageTs?: string; handoffMessageTs?: string } = {},
-  ): Promise<void> {
-    const approvals = result.pendingApprovals ?? [];
-    if (approvals.length || result.status === "pending_approval") {
-      await askForAgentRequestCommandApproval(client, ctx, turn, approvals, opts);
-      return;
-    }
-    if (result.status === "ok") {
-      await completeAgentRequest(client, ctx, result, opts.handoffMessageTs ?? opts.approvalMessageTs);
-      if (opts.approvalMessageTs && opts.handoffMessageTs && opts.approvalMessageTs !== opts.handoffMessageTs) {
-        await tryUpdateSlackMessage(
-          client,
-          ctx.dmChannel,
-          opts.approvalMessageTs,
-          `Posted the result from ${ctx.targetAgentLabel} back to ${ctx.originAgentLabel}.`,
-        );
-      }
-      return;
-    }
-    await failAgentRequest(
-      client,
-      ctx,
-      result.reason ?? result.status,
-      opts.handoffMessageTs ?? opts.approvalMessageTs,
-    );
-  }
-
-  async function postAgentRequests(
-    client: any,
-    ctx: {
-      requesterId: string;
-      channel: string;
-      replyThreadTs?: string;
-      threadOnly: boolean;
-      kind: SlackConversationKind;
-      channelName?: string;
-      audience: ActorAssertion[];
-      slackIdsByPrincipal?: ReadonlyMap<string, string>;
-    },
-    requests: readonly AgentRequestDirective[],
-  ): Promise<void> {
-    for (const req of requests) {
-      const target = resolveAgentRequestTarget(ctx.audience, req.targetUserId, ctx.slackIdsByPrincipal);
-      const originAgentLabel = channelAgentLabel(ctx.kind, ctx.channelName, ctx.channel);
-      if (!target || target.isExternalGuest) {
-        await client.chat.postMessage(
-          slackReplyArgs(
-            ctx.channel,
-            `${originAgentLabel} can only ask personal agents for internal people who are already in this conversation.`,
-            ctx.replyThreadTs,
-            { threadOnly: ctx.threadOnly },
-          ),
-        );
-        continue;
-      }
-
-      if (target.isBot) {
-        await client.chat.postMessage(
-          slackReplyArgs(
-            ctx.channel,
-            `${originAgentLabel}: ${target.displayName ?? "that"} is another agent — just @mention it in your reply to reach it; ask-agent is only for a person's private setup.`,
-            ctx.replyThreadTs,
-            { threadOnly: ctx.threadOnly },
-          ),
-        );
-        continue;
-      }
-
-      const requestId = randomUUID();
-      const targetAgentLabel = personalAgentLabel(target, req.targetUserId);
-      const base: Omit<SlackAgentRequestContext, "originStatusTs" | "dmChannel" | "dmMessageTs"> = {
-        requesterId: ctx.requesterId,
-        targetUserId: req.targetUserId,
-        ...(target.displayName ? { targetDisplayName: target.displayName } : {}),
-        originChannel: ctx.channel,
-        originConversationKind: ctx.kind,
-        ...(ctx.replyThreadTs ? { originThreadTs: ctx.replyThreadTs } : {}),
-        originThreadOnly: ctx.threadOnly,
-        ...(ctx.channelName ? { originChannelName: ctx.channelName } : {}),
-        task: req.task,
-        originAgentLabel,
-        targetAgentLabel,
-      };
-
-      let pendingCtx: SlackAgentRequestContext | undefined;
-      try {
-        const opened = await client.conversations.open({ users: req.targetUserId });
-        const dmChannel = String(opened?.channel?.id ?? "");
-        if (!dmChannel) {
-          await client.chat.postMessage(
-            slackReplyArgs(
-              ctx.channel,
-              `${originAgentLabel} couldn't open a DM to ${target.displayName ?? req.targetUserId}.`,
-              ctx.replyThreadTs,
-              {
-                threadOnly: ctx.threadOnly,
-              },
-            ),
-          );
-          continue;
-        }
-
-        pendingCtx = { ...base, dmChannel };
-        const status = await client.chat.postMessage(
-          slackReplyArgs(ctx.channel, agentRequestStatusText(pendingCtx, "waiting"), ctx.replyThreadTs, {
-            threadOnly: ctx.threadOnly,
-          }),
-        );
-        if (status?.ts) pendingCtx.originStatusTs = String(status.ts);
-
-        const prompt = agentRequestMessage({
-          requestId,
-          originAgentLabel,
-          targetAgentLabel,
-          task: req.task,
-        });
-        const dm = await client.chat.postMessage({
-          channel: dmChannel,
-          text: prompt.text,
-          ...botIdentityArgs(),
-          blocks: prompt.blocks,
-        });
-        if (dm?.ts) pendingCtx.dmMessageTs = String(dm.ts);
-        pendingSlackAgentRequests.set(requestId, pendingCtx);
-      } catch (err) {
-        const reason = `Slack couldn't send the personal-agent request to ${target.displayName ?? req.targetUserId}: ${(err as Error).message}`;
-        if (pendingCtx?.originStatusTs) {
-          await failAgentRequest(client, pendingCtx, reason);
-        } else {
-          await client.chat.postMessage(
-            slackReplyArgs(
-              ctx.channel,
-              `${originAgentLabel} couldn't ask ${targetAgentLabel}: ${(err as Error).message}`,
-              ctx.replyThreadTs,
-              {
-                threadOnly: ctx.threadOnly,
-              },
-            ),
-          );
-        }
-      }
+    for (const batch of batchPostMessageArgs(args)) {
+      await client.chat.postMessage(batch);
     }
   }
 
-  async function postApprovalFollowup(client: any, ctx: SlackApprovalContext, text: string): Promise<void> {
-    await client.chat.postMessage(slackReplyArgs(ctx.channel, text, ctx.replyThreadTs, { threadOnly: ctx.threadOnly }));
-  }
-
-  function personalAgentTurnText(ctx: SlackAgentRequestContext): string {
-    const destination = conversationPlaceLabel(
-      ctx.originConversationKind ?? "channel",
-      ctx.originChannelName,
-      ctx.originChannel,
-    );
-    return [
-      "[Agent-to-agent request]",
-      `${ctx.originAgentLabel} asked ${ctx.targetAgentLabel} to help with a task that may require this user's personal setup.`,
-      "",
-      "Task:",
-      ctx.task,
-      "",
-      `Run this in the user's personal context if appropriate. Do not reveal API keys, credentials, tokens, or other secrets. Return only the concrete outcome, evidence, or blocker that is safe to share back to ${destination}.`,
-    ].join("\n");
-  }
-
-  async function handleApprovalAction({ ack, body, action, client }: any): Promise<void> {
+  async function handleApprovalAction({ ack, body, action, client }: ActionArgs): Promise<void> {
     await ack();
-    const a = action as any;
-    const actionId = a.action_id as ApprovalActionId | undefined;
-    if (
-      actionId !== "hilo_allow_once" &&
-      actionId !== "hilo_allow_session" &&
-      actionId !== "hilo_allow_always" &&
-      actionId !== "hilo_deny"
-    ) {
-      return;
-    }
+    const parsed = parseBlockAction(action, APPROVAL_ACTION_IDS);
+    if (!parsed) return;
+    const { actionId, value: requestId } = parsed;
 
-    const requestId = String(a.value ?? "");
     let ctx = pendingSlackApprovals.get(requestId);
-    const clickerId = String((body as any)?.user?.id ?? "");
-    const channel = String((body as any)?.channel?.id ?? ctx?.channel ?? "");
-    const messageTs = (body as any)?.message?.ts as string | undefined;
-    const messageThreadTs = (body as any)?.message?.thread_ts as string | undefined;
+    const click = parseInteractionBody(body);
+    const { clickerId, messageTs, messageThreadTs } = click;
+    const channel = click.channel ?? ctx?.channel ?? "";
 
-    if (!ctx && channel) {
-      const fetched = await fetchStoredApproval(requestId);
-      if (fetched.state === "unavailable") {
-        if (clickerId) {
-          await client.chat
-            .postEphemeral({
-              channel,
-              user: clickerId,
-              text: "I couldn't check on that approval just now — try the button again in a moment.",
-            })
-            .catch(swallowAs("slack: chat.postEphemeral", undefined));
-        }
-        return;
-      }
-      const rebuilt =
-        fetched.state === "found"
-          ? recoveredApprovalContext(fetched.stored, {
-              channel,
-              ...(messageThreadTs ? { threadTs: messageThreadTs } : {}),
-            })
-          : null;
-      if (rebuilt) {
-        pendingSlackApprovals.remember(requestId, { ...rebuilt, recovered: true } as SlackApprovalContext);
-        ctx = pendingSlackApprovals.get(requestId);
-        console.log(`[slack-plugin] recovered approval ${requestId} from core (in-memory context was lost)`);
-      }
-    }
-
-    if (!ctx) {
-      if (channel && messageTs) {
-        await updateSlackMessage(
-          client,
-          channel,
-          messageTs,
-          "_That approval request expired — let me know when you want to try again._",
-        ).catch(swallowAs("slack: update approval message", undefined));
-      } else if (channel && clickerId) {
+    if (pendingSlackApprovals.busy(requestId)) {
+      if (channel && clickerId) {
         await client.chat
           .postEphemeral({
             channel,
             user: clickerId,
-            text: "That approval request expired — let me know when you want to try again.",
+            text: "This approval is being resolved right now — give it a moment.",
           })
           .catch(swallowAs("slack: chat.postEphemeral", undefined));
       }
       return;
     }
 
-    const requesterMatches = ctx.recovered
-      ? (await directory.classifyActor(client, clickerId)).externalId === ctx.requesterId
-      : clickerId === ctx.requesterId;
+    const fetched = channel ? await fetchStoredApproval(requestId) : ({ state: "unavailable" } as const);
+    if (fetched.state === "unavailable" && !ctx) {
+      if (channel && clickerId) {
+        await client.chat
+          .postEphemeral({
+            channel,
+            user: clickerId,
+            text: "I couldn't check on that approval just now — try the button again in a moment.",
+          })
+          .catch(swallowAs("slack: chat.postEphemeral", undefined));
+      }
+      return;
+    }
+    if (fetched.state === "gone") {
+      pendingSlackApprovals.settle(requestId);
+      if (channel && messageTs) {
+        await updateSlackMessage(client, channel, messageTs, `_${APPROVAL_EXPIRED}_`).catch(
+          swallowAs("slack: update approval message", undefined),
+        );
+      } else if (channel && clickerId) {
+        await client.chat
+          .postEphemeral({
+            channel,
+            user: clickerId,
+            text: APPROVAL_EXPIRED,
+          })
+          .catch(swallowAs("slack: chat.postEphemeral", undefined));
+      }
+      return;
+    }
+    const rebuilt =
+      fetched.state === "found"
+        ? recoveredApprovalContext(fetched.stored, {
+            channel,
+            ...(messageThreadTs ? { threadTs: messageThreadTs } : {}),
+          })
+        : null;
+    if (rebuilt && !ctx) {
+      pendingSlackApprovals.remember(requestId, { ...rebuilt, recovered: true } as SlackApprovalContext);
+      ctx = pendingSlackApprovals.get(requestId);
+      console.log(`[slack-plugin] recovered approval ${requestId} from core (in-memory context was lost)`);
+    } else if (rebuilt && ctx) {
+      ctx = {
+        ...ctx,
+        requesterId: rebuilt.requesterId,
+        turn: rebuilt.turn as SlackApprovalContext["turn"],
+        ...(rebuilt.kind ? { kind: rebuilt.kind } : {}),
+        ...(rebuilt.grantModes ? { grantModes: rebuilt.grantModes } : {}),
+        recovered: true,
+      };
+    }
+
+    if (!ctx) {
+      if (channel && messageTs) {
+        await updateSlackMessage(client, channel, messageTs, `_${APPROVAL_EXPIRED}_`).catch(
+          swallowAs("slack: update approval message", undefined),
+        );
+      } else if (channel && clickerId) {
+        await client.chat
+          .postEphemeral({
+            channel,
+            user: clickerId,
+            text: APPROVAL_EXPIRED,
+          })
+          .catch(swallowAs("slack: chat.postEphemeral", undefined));
+      }
+      return;
+    }
+
+    const requesterMatches =
+      clickerId === ctx.requesterId ||
+      (ctx.recovered === true &&
+        samePerson((await directory.classifyActor(client, clickerId)).externalId, ctx.requesterId));
     if (!requesterMatches) {
       await client.chat
         .postEphemeral({
           channel,
           user: clickerId,
-          text: "Only the person who requested this command can approve or deny it.",
+          text: APPROVAL_REQUESTER_ONLY,
         })
         .catch(swallowAs("slack: chat.postEphemeral", undefined));
       return;
@@ -585,7 +284,7 @@ export function createApprovals(deps: {
     }
     if (begun.state !== "ready") return;
 
-    const selected = approvalScope(actionId);
+    const selected = approvalDecision(actionId);
     const approval = {
       requestId,
       approved: selected !== "deny",
@@ -598,94 +297,135 @@ export function createApprovals(deps: {
       settled = true;
     };
 
+    const delegated = isSubagentThreadRef(ctx.turn.conversation.threadRef);
+    const automated = Boolean(automationDestination(ctx.turn));
+    const deliversElsewhere = automated || repliesOffSlack(ctx.turn);
     const cardChannel = ctx.approvalChannel;
     const cardIsRemote = cardChannel !== ctx.channel;
+    const decided: ApprovalDecisionRecord = { decision: selected, state: "done" };
+    const decisionCard = (extra: string[] = []) => approvalDecisionMessage(ctx, decided, extra);
+    const updateCard = (card: { text: string; blocks: Array<Record<string, unknown>> }) =>
+      updateSlackMessage(client, cardChannel, messageTs, card.text, card.blocks);
+    await updateCard(approvalDecisionMessage(ctx, { ...decided, state: "pending" })).catch(
+      swallowAs("slack: update approval message", undefined),
+    );
     try {
       const approver = await directory.classifyActor(client, clickerId);
       const onQueued =
-        messageTs && !cardIsRemote
+        messageTs && !cardIsRemote && !delegated && !deliversElsewhere && !ctx.turn.surfaceTools
           ? (runId: string): void => {
-              bridge.reportRunEditRef(runId, messageTs);
+              void core
+                .reportRunEditRef(runId, messageTs)
+                .catch(swallowAs("slack: delivery-state checkpoint", undefined));
             }
           : undefined;
+      const sealedOut = async (result: TurnResult): Promise<boolean> => {
+        const retained = result.pendingApprovals?.find((item) => item.requestId === requestId);
+        if (result.status !== "pending_approval" || (result.pendingApprovals?.length && !retained)) return false;
+        pendingSlackApprovals.remember(requestId, ctx);
+        const note = result.reason ?? AWAITING_APPROVAL;
+        const retry = approvalMessage([
+          {
+            requestId,
+            command: ctx.command,
+            reason: ctx.reason,
+            ...(ctx.purpose ? { purpose: ctx.purpose } : {}),
+            ...(ctx.summary ? { summary: ctx.summary } : {}),
+            ...(ctx.kind ? { kind: ctx.kind } : {}),
+            ...(ctx.grantModes ? { grantModes: ctx.grantModes } : {}),
+            ...retained,
+          },
+        ]);
+        await updateSlackMessage(
+          client,
+          cardChannel,
+          messageTs,
+          `${note} This approval stays pending; try again once the conversation is unblocked.`,
+          [{ type: "section", text: { type: "mrkdwn", text: note } }, ...retry.blocks],
+        ).catch(swallowAs("slack: update approval message", undefined));
+        return true;
+      };
+
       if (selected === "deny") {
-        await callCore({ ...ctx.turn, actor: approver, approval }, onQueued ? { onQueued } : {});
+        const outcome = await runTurn({ ...ctx.turn, actor: approver, approval }, onQueued ? { onQueued } : {});
         settle();
-        await updateSlackMessage(client, cardChannel, messageTs, `Denied ${inlineCode(ctx.command)}.`);
-        if (ctx.agentRequest) {
-          await failAgentRequest(
-            client,
-            ctx.agentRequest,
-            `${inlineCode(ctx.command)} was denied.`,
-            ctx.agentRequest.dmMessageTs,
-          );
-        }
+        if (await sealedOut(outcome.result)) return;
+        await updateCard(decisionCard());
+        ackConveyedQuarantine(outcome);
         return;
       }
 
-      let scopeLabel = "Allowed always";
-      if (selected === "once") scopeLabel = "Allowed once";
-      else if (selected === "session") scopeLabel = "Allowed for this conversation";
-      await updateSlackMessage(client, cardChannel, messageTs, `${scopeLabel}; running ${inlineCode(ctx.command)}...`);
-      const result = await callCore({ ...ctx.turn, actor: approver, approval }, onQueued ? { onQueued } : {});
+      const outcome = await runTurn(
+        { ...ctx.turn, actor: approver, approval },
+        { ...(onQueued ? { onQueued } : {}), ...(deliversElsewhere ? { deferDeliveryAck: true } : {}) },
+      );
+      const result = outcome.result;
       settle();
 
-      if (ctx.agentRequest) {
-        await handleAgentRequestResult(client, ctx.agentRequest, ctx.turn, result, {
-          approvalMessageTs: messageTs,
-          handoffMessageTs: ctx.agentRequest.dmMessageTs,
-        });
+      if (await sealedOut(result)) return;
+
+      if (result.steered) {
+        await updateCard(decisionCard());
+        return;
+      }
+
+      if (delegated) {
+        await updateCard(
+          decisionCard([
+            result.status === "failed" || result.status === "refused"
+              ? `The delegated task could not continue: ${result.reason ?? "execution failed"}`
+              : RESULTS_RETURN,
+          ]),
+        );
         return;
       }
 
       if (result.status === "ok") {
+        if (deliversElsewhere) {
+          await updateCard(
+            decisionCard([automated ? "Results will be delivered to the destination." : RESULTS_RETURN]),
+          );
+          return;
+        }
         if (ctx.threadOnly && ctx.replyThreadTs) threads.mark(ctx.channel, ctx.replyThreadTs, true);
         const cleanedContinuation = cleanAgentReplyForSlack(result.reply ?? "");
         const replyBody = stripAckPrefix(cleanedContinuation.text, ctx.ackedFirstBlock);
-        const { reactions, agentRequests } = cleanedContinuation;
-        const actionableAgentRequests = ctx.threadOnly ? agentRequests : [];
-        let reply = "(no response)";
+        const { reactions } = cleanedContinuation;
+        if (ctx.turn.surfaceTools && !replyBody && !result.attachments?.length && !reactions.length) {
+          await updateCard(decisionCard());
+          return;
+        }
+        let reply = result.stopped ? "" : "(no response)";
         if (replyBody) reply = toSlackMrkdwn(replyBody);
-        else if (result.attachments?.length || reactions.length || actionableAgentRequests.length) reply = "Done.";
-        if (cardIsRemote) {
-          await updateSlackMessage(client, cardChannel, messageTs, `Approved; ran ${inlineCode(ctx.command)}.`);
-          await postApprovalFollowup(client, ctx, reply);
+        else if (result.attachments?.length || reactions.length) reply = "Done.";
+        if (cardIsRemote || !reply || result.persona) {
+          await updateCard(decisionCard());
+          if (reply) await postApprovalFollowup(client, ctx, reply, result.persona);
         } else {
-          await updateSlackMessage(client, cardChannel, messageTs, reply);
+          const replyBlocks = slackSectionBlocks(reply);
+          await updateSlackMessage(
+            client,
+            cardChannel,
+            messageTs,
+            reply,
+            replyBlocks.length < 48 ? [...replyBlocks, ...approvalDecisionMessage(ctx, decided).blocks] : undefined,
+          );
         }
         if (result.attachments?.length) {
           try {
-            await uploadAttachments(
-              client,
-              ctx.channel,
-              ctx.replyThreadTs,
-              result.attachments,
-              fetchBlobFromCore,
-              fetchFileArtifactFromCore,
-            );
+            await uploadAttachments(client, ctx.channel, ctx.replyThreadTs, result.attachments, core);
           } catch (err) {
-            console.error("[slack-plugin] file upload failed:", (err as Error).message);
-            await postApprovalFollowup(client, ctx, uploadFailureNote(err));
+            console.error("[slack-plugin] file upload failed:", errMessage(err));
+            await postApprovalFollowup(client, ctx, uploadFailureNote(err), result.persona);
           }
         }
         const { directives } = resolveReactionTargets(reactions, ctx.allowedTs ?? new Set());
         await applyAndLogReactions(client, ctx.channel, ctx.triggerTs, directives);
-        if (actionableAgentRequests.length) {
-          await postAgentRequests(
-            client,
-            {
-              requesterId: ctx.requesterId,
-              channel: ctx.channel,
-              ...(ctx.replyThreadTs ? { replyThreadTs: ctx.replyThreadTs } : {}),
-              threadOnly: ctx.threadOnly,
-              kind: ctx.turn.conversation.kind,
-              ...(ctx.turn.conversation.channelName ? { channelName: ctx.turn.conversation.channelName } : {}),
-              audience: ctx.turn.conversation.audience ?? [],
-              ...(ctx.slackIdsByPrincipal ? { slackIdsByPrincipal: ctx.slackIdsByPrincipal } : {}),
-            },
-            actionableAgentRequests,
-          );
-        }
+        return;
+      }
+
+      if (result.status === "silent" || result.status === "queued") {
+        await updateCard(decisionCard());
         return;
       }
 
@@ -703,28 +443,21 @@ export function createApprovals(deps: {
           ...(ctx.slackIdsByPrincipal ? { slackIdsByPrincipal: ctx.slackIdsByPrincipal } : {}),
           ...(ctx.recovered ? { recovered: true } : {}),
         });
-        const msg = approvalMessage(approvals);
-        await updateSlackMessage(client, cardChannel, messageTs, msg.text, msg.blocks);
+        await updateCard(decisionCard(["A new command needs approval; its card will arrive separately."]));
         return;
       }
 
-      const failLink = isBoundaryRefusal(result.reason) ? null : (result.adminUrl ?? null);
+      const failLink = result.refusalKind === "internal_only" ? null : (result.adminUrl ?? null);
       const failDetail = failLink ? ` Full error: ${failLink}` : "";
-      await updateSlackMessage(
-        client,
-        cardChannel,
-        messageTs,
-        `I can't continue — ${result.reason ?? "refused"}.${failDetail}`,
-      );
+      await updateCard(decisionCard([`I can't continue — ${userFacingFailureClause(result)}.${failDetail}`]));
+      ackConveyedQuarantine(outcome);
     } catch (err) {
-      const msg = (err as Error).message;
+      console.error("%s", `[slack] approval ${requestId} action failed:`, errMessage(err));
+      const msg = turnFailureText(err);
       if (settled) {
         await updateSlackMessage(client, cardChannel, messageTs, `⚠️ ${msg}`).catch(
           swallowAs("slack: update approval message", undefined),
         );
-        if (ctx.agentRequest) {
-          await failAgentRequest(client, ctx.agentRequest, msg, ctx.agentRequest.dmMessageTs);
-        }
         return;
       }
       pendingSlackApprovals.release(requestId);
@@ -735,6 +468,8 @@ export function createApprovals(deps: {
           reason: ctx.reason,
           ...(ctx.purpose ? { purpose: ctx.purpose } : {}),
           ...(ctx.summary ? { summary: ctx.summary } : {}),
+          ...(ctx.kind ? { kind: ctx.kind } : {}),
+          ...(ctx.grantModes ? { grantModes: ctx.grantModes } : {}),
         },
       ]);
       await updateSlackMessage(
@@ -753,110 +488,9 @@ export function createApprovals(deps: {
     }
   }
 
-  async function handleAgentRequestAction({ ack, body, action, client }: any): Promise<void> {
-    await ack();
-    const a = action as any;
-    const actionId = a.action_id as AgentRequestActionId | undefined;
-    if (actionId !== "agent_request_run" && actionId !== "agent_request_deny") return;
-
-    const requestId = String(a.value ?? "");
-    const ctx = pendingSlackAgentRequests.get(requestId);
-    const clickerId = String((body as any)?.user?.id ?? "");
-    const channel = String((body as any)?.channel?.id ?? ctx?.dmChannel ?? "");
-    const messageTs = (body as any)?.message?.ts as string | undefined;
-
-    if (!ctx) {
-      if (channel && messageTs) {
-        await updateSlackMessage(
-          client,
-          channel,
-          messageTs,
-          "_That agent request expired — ask the channel agent to send it again._",
-        ).catch(swallowAs("slack: update agent-request message", undefined));
-      } else if (channel && clickerId) {
-        await client.chat
-          .postEphemeral({
-            channel,
-            user: clickerId,
-            text: "That agent request expired — ask the channel agent to send it again.",
-          })
-          .catch(swallowAs("slack: chat.postEphemeral", undefined));
-      }
-      return;
-    }
-
-    if (clickerId !== ctx.targetUserId) {
-      await client.chat
-        .postEphemeral({
-          channel: ctx.dmChannel,
-          user: clickerId,
-          text: "Only the person whose personal agent was asked can approve or decline this request.",
-        })
-        .catch(swallowAs("slack: chat.postEphemeral", undefined));
-      return;
-    }
-
-    pendingSlackAgentRequests.delete(requestId);
-    const decision = agentRequestAction(actionId);
-    if (decision === "deny") {
-      await updateSlackMessage(
-        client,
-        ctx.dmChannel,
-        messageTs ?? ctx.dmMessageTs,
-        `Declined. I won't run this in ${ctx.targetAgentLabel}.`,
-      );
-      await updateSlackMessage(client, ctx.originChannel, ctx.originStatusTs, agentRequestStatusText(ctx, "declined"));
-      return;
-    }
-
-    await updateSlackMessage(
-      client,
-      ctx.dmChannel,
-      messageTs ?? ctx.dmMessageTs,
-      `Approved. Running with ${ctx.targetAgentLabel} now...`,
-    );
-    await updateSlackMessage(client, ctx.originChannel, ctx.originStatusTs, agentRequestStatusText(ctx, "running"));
-
-    try {
-      const classified = await directory.classifyUserCached(client, ctx.targetUserId);
-      const actor = classified.actor;
-      if (actor.isExternalGuest) throw new Error("the target user is not internal");
-      const personalTurn: Omit<CoreTurnBody, "approval"> = {
-        actor,
-        conversation: {
-          kind: "dm",
-          threadRef: dmThreadRef(ctx.dmChannel),
-          audience: [actor],
-        },
-        deliveryTarget: encodeDeliveryTarget(ctx.dmChannel),
-        text: personalAgentTurnText(ctx),
-        gatewayContext: {
-          location: `an agent-to-agent handoff in a direct message with ${actor.displayName ?? ctx.targetUserId}`,
-          details: {
-            channel: ctx.dmChannel,
-            requested_by_channel: ctx.originChannel,
-            ...(ctx.originThreadTs ? { requested_by_thread_ts: ctx.originThreadTs } : {}),
-          },
-          instructions:
-            "You are answering an agent-to-agent handoff. Work only with this user's personal context and return a concise result safe to share back to the originating Slack thread.",
-          ...(ids.botHandle ? { botHandle: ids.botHandle } : {}),
-        },
-        ...(classified.timezone ? { timezone: classified.timezone } : {}),
-      };
-      const result = await callCore(personalTurn);
-      await handleAgentRequestResult(client, ctx, personalTurn, result, {
-        handoffMessageTs: messageTs ?? ctx.dmMessageTs,
-      });
-    } catch (err) {
-      const msg = (err as Error).message;
-      await failAgentRequest(client, ctx, msg, messageTs ?? ctx.dmMessageTs);
-    }
-  }
-
   function registerActions(app: { action(pattern: RegExp, handler: (args: any) => Promise<void>): void }): void {
     app.action(/^hilo_/, handleApprovalAction);
-    app.action(/^agent_request_/, handleAgentRequestAction);
   }
 
-  return { rememberSlackApprovals, postApprovalButtons, postAgentRequests, registerActions };
+  return { rememberSlackApprovals, registerActions };
 }

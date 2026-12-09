@@ -1,16 +1,55 @@
-import type {
-  Delivery,
-  DeliveryProvenance,
-  Destination,
-  OutgoingAttachment,
-  SurfaceContextQuery,
-  SurfaceContextResult,
-} from "../types.ts";
+import type { Delivery, DeliveryProvenance, Destination, IncomingAttachment, OutgoingAttachment } from "../types.ts";
 import { scopeId as makeScopeId } from "../types.ts";
 import type { DeliveryStore } from "../delivery/delivery-store.ts";
+import type { Tenant } from "../tenants/context.ts";
 import type { ChannelResolution, GroupResolution, RecipientResolution } from "../directory/directory-store.ts";
 import { isVisible } from "../directory/visibility.ts";
 import { swallow } from "../util/errors.ts";
+import type { SurfaceSearchRoom } from "./room-audience.ts";
+
+export type { SurfaceSearchRoom };
+
+export interface SurfaceContextQuery {
+  rateLimitRecipient?: { target: string; user: string };
+  conversationTarget?: string;
+  channelId?: string;
+  channelName?: string;
+  count?: number;
+  viewer?: string;
+  before?: string;
+  match?: string;
+  live?: boolean;
+  searchAll?: string;
+  viewerToken?: string;
+  viewerSlackId?: string;
+  searchRoom?: SurfaceSearchRoom;
+  file?: { ts: string; threadTs?: string; name?: string };
+  fileIds?: string[];
+  openGroup?: { participants: string[] };
+  syncDirectory?: boolean;
+}
+
+export interface SurfaceContextResult {
+  messages: unknown[];
+  hasMore?: boolean;
+  nextBefore?: string;
+  note?: string;
+  selfTs?: string[];
+  liveSearch?: "unconfigured" | "unconnected";
+  attachments?: IncomingAttachment[];
+  issues?: string[];
+  group?: { groupId: string };
+}
+
+export interface SurfaceContextRequest {
+  id: string;
+  source: string;
+  createdAt: number;
+  status: "pending" | "done" | "failed";
+  query: SurfaceContextQuery;
+  result?: SurfaceContextResult;
+  error?: string;
+}
 
 export function principalDestination(target: string, onBehalfOf: string): Destination {
   return { type: "principal", target, audienceScopeId: makeScopeId("personal", target), onBehalfOf };
@@ -24,7 +63,7 @@ export interface ReachDirectory {
   groupMember(groupId: string, principalId: string): Promise<boolean>;
   directoryMember(principalId: string): Promise<{ type: string } | null>;
   openGroup?(participants: readonly string[]): Promise<{ groupId: string } | { error: string } | null>;
-  registerGroup?(groupId: string, participants: readonly string[]): Promise<void>;
+  registerGroup?(groupId: string, participants: readonly string[]): Promise<void | boolean>;
 }
 
 const MAX_GROUP_DM_PARTICIPANTS = 8;
@@ -256,11 +295,6 @@ export async function resolveReachTarget(
   };
 }
 
-export function attributeRelay(text: string, senderDisplayName: string | undefined): string {
-  const who = senderDisplayName?.trim();
-  return who ? `${who} asked me to pass on:\n${text}` : text;
-}
-
 export interface ReachEnqueueInput {
   deliveries: DeliveryStore;
   destination: Destination;
@@ -288,11 +322,30 @@ export function withDelete(destination: Destination, del: { messageTs: string } 
 }
 
 export function withThread(destination: Destination, threadTs: string | undefined): Destination {
-  return threadTs ? { ...destination, target: `${destination.target}:${threadTs}` } : destination;
+  if (!threadTs) return destination;
+  return destination.type === "principal"
+    ? { ...destination, threadTs }
+    : { ...destination, target: `${destination.target}:${threadTs}` };
 }
 
-export function withEdit(destination: Destination, editRef: string | undefined): Destination {
-  return editRef ? { ...destination, editRef } : destination;
+export function withEdit(destination: Destination, messageTs: string | undefined): Destination {
+  return messageTs ? { ...destination, edit: { messageTs } } : destination;
+}
+
+export function withWebTranscriptText(destination: Destination): Destination {
+  return destination.type === "web" ? { ...destination, webTranscript: { kind: "reply" } } : destination;
+}
+
+export async function throughItsPoster(
+  deliveries: Pick<DeliveryStore, "posted">,
+  tenant: Tenant,
+  made: Destination,
+): Promise<Destination> {
+  const ts = (made.edit ?? made.delete)?.messageTs;
+  const posted = ts ? await deliveries.posted(tenant, made.target, ts) : null;
+  if (!posted) return made;
+  const { account: _made, ...destination } = made;
+  return posted.destination.account ? { ...destination, account: posted.destination.account } : destination;
 }
 
 export async function reachEnqueue(input: ReachEnqueueInput): Promise<Delivery> {
@@ -305,12 +358,10 @@ export async function reachEnqueue(input: ReachEnqueueInput): Promise<Delivery> 
       ...(input.shadow ? { shadow: true } : {}),
     });
   }
-  const relayPrefixed = isThirdPartyRelay(input.destination, input.attributeAs)
-    ? attributeRelay(input.text, input.attributeAs)
-    : input.text;
+  const relaySender = isThirdPartyRelay(input.destination, input.attributeAs) ? input.attributeAs?.trim() : undefined;
   return input.deliveries.enqueue({
-    destination: input.destination,
-    text: relayPrefixed,
+    destination: relaySender ? { ...input.destination, relaySender } : input.destination,
+    text: input.text,
     ...(input.attachments?.length ? { attachments: input.attachments } : {}),
     idempotencyKey: input.idempotencyKey,
     ...(input.provenance ? { provenance: input.provenance } : {}),

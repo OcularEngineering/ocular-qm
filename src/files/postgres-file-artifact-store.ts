@@ -1,11 +1,15 @@
-import { createPgPool } from "../persistence/pg-pool.ts";
+import { MIMEType } from "node:util";
+import { likeContains } from "../persistence/like.ts";
+import { createPgPool, withPgTransaction } from "../persistence/pg-pool.ts";
 import type { ScopeId } from "../types.ts";
 import type { DurableByteStore } from "./durable-byte-store.ts";
 import {
+  FileArtifactDeletedError,
   clampLimit,
   decodeCursor,
   encodeCursor,
   type FileArtifact,
+  type FileArtifactRef,
   type FileArtifactStore,
   type FileDirection,
   type FilePage,
@@ -13,32 +17,13 @@ import {
   type ListOwnedOptions,
 } from "./file-artifact-store.ts";
 
-const SCHEMA = [
-  `CREATE TABLE IF NOT EXISTS file_artifacts(
-    id               TEXT PRIMARY KEY,
-    kind             TEXT NOT NULL DEFAULT 'file',
-    owner_scope_id   TEXT NOT NULL,
-    path             TEXT NOT NULL,
-    name             TEXT NOT NULL,
-    mimetype         TEXT NOT NULL,
-    size_bytes       BIGINT NOT NULL,
-    blob_key         TEXT,
-    sha256           TEXT,
-    direction        TEXT NOT NULL,
-    created_by       TEXT NOT NULL,
-    created_in_scope TEXT,
-    created_at       BIGINT NOT NULL,
-    updated_at       BIGINT NOT NULL,
-    enabled          BOOLEAN NOT NULL DEFAULT TRUE,
-    source           TEXT NOT NULL DEFAULT 'live'
-  )`,
-  `CREATE INDEX IF NOT EXISTS file_artifacts_owner_created
-    ON file_artifacts (owner_scope_id, created_at DESC, id DESC)`,
-  `CREATE INDEX IF NOT EXISTS file_artifacts_owner_path
-    ON file_artifacts (owner_scope_id, path)`,
-  `CREATE INDEX IF NOT EXISTS file_artifacts_scope_created
-    ON file_artifacts (created_in_scope, created_at DESC, id DESC) WHERE enabled = TRUE`,
-];
+function storedMimetype(mimetype: string): string {
+  try {
+    return new MIMEType(mimetype).toString();
+  } catch {
+    return "application/octet-stream";
+  }
+}
 
 function rowToArtifact(r: Record<string, unknown>): FileArtifact {
   return {
@@ -64,11 +49,71 @@ export function createPostgresFileArtifactStore(
   connectionString: string,
   byteStore: DurableByteStore,
 ): FileArtifactStore {
-  const { q, query } = createPgPool(connectionString, SCHEMA);
+  const { q, query, pool, forTenant } = createPgPool(connectionString);
+
+  async function getRows(ids: readonly string[]): Promise<FileArtifact[]> {
+    if (ids.length === 0) return [];
+    const rows = await q("SELECT * FROM file_artifacts WHERE id = ANY($1::text[])", [ids]);
+    return rows.map(rowToArtifact);
+  }
 
   async function getRow(id: string): Promise<FileArtifact | null> {
-    const rows = await q("SELECT * FROM file_artifacts WHERE id = $1", [id]);
-    return rows.length ? rowToArtifact(rows[0]!) : null;
+    return (await getRows([id]))[0] ?? null;
+  }
+
+  async function listFiles(
+    scopes: readonly ScopeId[],
+    opts?: ListOwnedOptions,
+    sharedRefs?: readonly FileArtifactRef[],
+  ): Promise<FilePage> {
+    if (scopes.length === 0 && !sharedRefs?.length) return { files: [] };
+    const limit = clampLimit(opts?.limit);
+    const cursor = opts?.cursor ? decodeCursor(opts.cursor) : null;
+    const params: unknown[] = [scopes as string[]];
+    let access = "owner_scope_id = ANY($1::text[])";
+    if (sharedRefs !== undefined) {
+      const ownersIdx = params.push(sharedRefs.map((r) => r.ownerScopeId));
+      const idsIdx = params.push(sharedRefs.map((r) => r.id));
+      access = `(${access} OR (enabled = TRUE AND (owner_scope_id, id) IN (SELECT * FROM unnest($${ownersIdx}::text[], $${idsIdx}::text[]))))`;
+    }
+    const filters = [access];
+    if (opts?.createdInScope != null) {
+      params.push(opts.createdInScope);
+      filters.push(`created_in_scope = $${params.length}::text`);
+    }
+    if (!opts?.includeDisabled) filters.push("enabled = TRUE");
+    if (opts?.nameQuery != null) {
+      params.push(likeContains(opts.nameQuery));
+      filters.push(`name ILIKE $${params.length}::text ESCAPE '\\'`);
+    }
+    if (opts?.name != null) {
+      params.push(opts.name);
+      filters.push(`name = $${params.length}::text`);
+    }
+    const visible = `SELECT * FROM file_artifacts WHERE ${filters.join(" AND ")}`;
+    const documents =
+      sharedRefs === undefined
+        ? visible
+        : `
+      SELECT DISTINCT ON (COALESCE(created_in_scope, owner_scope_id), COALESCE(sha256, 'id:' || id)) *
+      FROM (${visible}) visible
+      ORDER BY COALESCE(created_in_scope, owner_scope_id), COALESCE(sha256, 'id:' || id),
+               (owner_scope_id = ANY($1::text[])) DESC, created_at ASC, id ASC`;
+    let pageFilter = "";
+    if (cursor) {
+      params.push(cursor.createdAt, cursor.id);
+      pageFilter = `WHERE (created_at, id) < ($${params.length - 1}::bigint, $${params.length}::text)`;
+    }
+    params.push(limit + 1);
+    const rows = await q(
+      `SELECT * FROM (${documents}) documents ${pageFilter}
+      ORDER BY created_at DESC, id DESC LIMIT $${params.length}`,
+      params,
+    );
+    const all = rows.map(rowToArtifact);
+    const files = all.slice(0, limit);
+    const nextCursor = all.length > limit && files.length > 0 ? encodeCursor(files[files.length - 1]!) : undefined;
+    return { files, ...(nextCursor ? { nextCursor } : {}) };
   }
 
   return {
@@ -80,30 +125,50 @@ export function createPostgresFileArtifactStore(
         input.data,
         input.maxBytes != null ? { maxBytes: input.maxBytes } : {},
       );
+      return this.publish({ ...input, blobKey, sizeBytes, sha256 });
+    },
+
+    async publish(input) {
+      const { blobKey, sizeBytes, sha256 } = input;
       const at = input.createdAt ?? Date.now();
-      const ins = await query(
-        `INSERT INTO file_artifacts
+      return withPgTransaction(await pool(), async (client) => {
+        if (input.reuseExistingPath) {
+          await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
+            `file-path:${input.ownerScopeId}:${input.path}`,
+          ]);
+          const existing = await client.query(
+            "SELECT * FROM file_artifacts WHERE owner_scope_id=$1 AND path=$2 AND enabled=TRUE ORDER BY created_at DESC,id DESC LIMIT 1",
+            [input.ownerScopeId, input.path],
+          );
+          if (existing.rows[0]) return { artifact: rowToArtifact(existing.rows[0]), created: false };
+        }
+        await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`file-artifact:${input.id}`]);
+        const deleted = await client.query("SELECT id FROM file_artifact_deletions WHERE id=$1", [input.id]);
+        if (deleted.rows.length) throw new FileArtifactDeletedError();
+        const ins = await client.query(
+          `INSERT INTO file_artifacts
            (id, kind, owner_scope_id, path, name, mimetype, size_bytes, blob_key, sha256,
             direction, created_by, created_in_scope, created_at, updated_at, enabled, source)
          VALUES ($1,'file',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$12,TRUE,'live')
-         ON CONFLICT (id) DO NOTHING`,
-        [
-          input.id,
-          input.ownerScopeId,
-          input.path,
-          input.name,
-          input.mimetype,
-          sizeBytes,
-          blobKey,
-          sha256,
-          input.direction,
-          input.createdBy,
-          input.createdInScope ?? null,
-          at,
-        ],
-      );
-      const row = (await getRow(input.id))!;
-      return { artifact: row, created: ins.rowCount > 0 };
+         ON CONFLICT (tenant_id, id) DO NOTHING`,
+          [
+            input.id,
+            input.ownerScopeId,
+            input.path,
+            input.name,
+            storedMimetype(input.mimetype),
+            sizeBytes,
+            blobKey,
+            sha256,
+            input.direction,
+            input.createdBy,
+            input.createdInScope ?? null,
+            at,
+          ],
+        );
+        const result = await client.query("SELECT * FROM file_artifacts WHERE id=$1", [input.id]);
+        return { artifact: rowToArtifact(result.rows[0]), created: (ins.rowCount ?? 0) > 0 };
+      });
     },
 
     async get(id, opts) {
@@ -113,52 +178,39 @@ export function createPostgresFileArtifactStore(
       return r;
     },
 
-    async open(id) {
+    async getMany(ids) {
+      const unique = [...new Set(ids)];
+      return (await getRows(unique)).filter((r) => r.enabled);
+    },
+
+    async openArtifact(artifact, range) {
+      if (!artifact.enabled || !artifact.blobKey) return null;
+      const bytes = await byteStore.open(artifact.blobKey, range);
+      if (!bytes) return null;
+      return { artifact, sizeBytes: bytes.sizeBytes, stream: bytes.stream };
+    },
+
+    async open(id, range) {
       const r = await getRow(id);
       if (!r || !r.enabled || !r.blobKey) return null;
-      const bytes = await byteStore.open(r.blobKey);
+      const bytes = await byteStore.open(r.blobKey, range);
       if (!bytes) return null;
       return { artifact: r, sizeBytes: bytes.sizeBytes, stream: bytes.stream };
     },
 
-    async listOwnedByScopes(scopes: readonly ScopeId[], opts?: ListOwnedOptions): Promise<FilePage> {
-      if (scopes.length === 0) return { files: [] };
-      const limit = clampLimit(opts?.limit);
-      const cursor = opts?.cursor ? decodeCursor(opts.cursor) : null;
-      const params: unknown[] = [scopes as string[]];
-      const filters = ["owner_scope_id = ANY($1::text[])"];
-      if (!opts?.includeDisabled) filters.push("enabled = TRUE");
-      if (opts?.createdInScope != null) {
-        params.push(opts.createdInScope);
-        filters.push(`created_in_scope = $${params.length}::text`);
-      }
-      if (cursor) {
-        params.push(cursor.createdAt, cursor.id);
-        filters.push(`(created_at, id) < ($${params.length - 1}::bigint, $${params.length}::text)`);
-      }
-      params.push(limit + 1);
-      const rows = await q(
-        `SELECT * FROM file_artifacts
-           WHERE ${filters.join(" AND ")}
-           ORDER BY created_at DESC, id DESC
-           LIMIT $${params.length}`,
-        params,
-      );
-      const all = rows.map(rowToArtifact);
-      const page = all.slice(0, limit);
-      const nextCursor = all.length > limit && page.length > 0 ? encodeCursor(page[page.length - 1]!) : undefined;
-      return { files: page, ...(nextCursor ? { nextCursor } : {}) };
-    },
+    listOwnedByScopes: (scopes, opts) => listFiles(scopes, opts),
 
-    async resolveByOwnerPaths(refs) {
+    listDocuments: (scopes, sharedRefs, opts) => listFiles(scopes, opts, sharedRefs),
+
+    async resolveByIds(refs) {
       if (refs.length === 0) return [];
       const owners = refs.map((r) => r.ownerScopeId as string);
-      const paths = refs.map((r) => r.path);
+      const ids = refs.map((r) => r.id);
       const rows = await q(
         `SELECT * FROM file_artifacts
            WHERE enabled = TRUE
-             AND (owner_scope_id, path) IN (SELECT * FROM unnest($1::text[], $2::text[]))`,
-        [owners, paths],
+             AND (owner_scope_id, id) IN (SELECT * FROM unnest($1::text[], $2::text[]))`,
+        [owners, ids],
       );
       return rows.map(rowToArtifact);
     },
@@ -167,8 +219,22 @@ export function createPostgresFileArtifactStore(
       await query("UPDATE file_artifacts SET enabled = $2, updated_at = $3 WHERE id = $1", [id, enabled, Date.now()]);
     },
 
+    async setOwnerScope(tenant, id, ownerScopeId) {
+      await forTenant(tenant).q(
+        "UPDATE file_artifacts SET owner_scope_id = $3, updated_at = $4 WHERE tenant_id = $1 AND id = $2",
+        [tenant.id, id, ownerScopeId, Date.now()],
+      );
+    },
+
     async delete(id) {
-      await query("DELETE FROM file_artifacts WHERE id = $1", [id]);
+      await withPgTransaction(await pool(), async (client) => {
+        await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`file-artifact:${id}`]);
+        await client.query(
+          "INSERT INTO file_artifact_deletions(id,deleted_at) VALUES($1,$2) ON CONFLICT (tenant_id, id) DO NOTHING",
+          [id, Date.now()],
+        );
+        await client.query("DELETE FROM file_artifacts WHERE id=$1", [id]);
+      });
     },
   };
 }

@@ -13,7 +13,6 @@ const SECRETS = {
   CORE_SIGNING_SECRET: "core-signing-supersecret".repeat(2),
   PORTAL_IDENTITY_SECRET: "portal-identity-supersecret",
   SKILL_SIGNING_SECRET: "skill-signing-supersecret".repeat(2),
-  FLY_SANDBOX_API_TOKEN: "fly-api-supersecret",
   SB_TOKEN: "sandbox-forwarded-supersecret",
   PLUG_TOKEN: "plugin-supersecret",
   SLACK_BOT_TOKEN: "xoxb-dual-role-supersecret",
@@ -21,7 +20,13 @@ const SECRETS = {
   PUBLIC_API_URL: "https://core.example.test",
   EXTRA_API_KEY: "config-declared-extra-supersecret",
   EXAMPLE_SCREEN_TOKEN: "security-screen-supersecret",
+  OIDC_CLIENT_ID: "oidc-client",
+  OIDC_CLIENT_SECRET: "oidc-client-supersecret",
+  PORTAL_EXPECTED_TEAM_ID: "T123",
+  PORTAL_SESSION_SECRET: "portal-session-supersecret".repeat(2),
 };
+
+const PORTAL_SIGN_IN = `OIDC_CLIENT_ID=oidc-client\nOIDC_CLIENT_SECRET=oidc-secret\nPORTAL_EXPECTED_TEAM_ID=T123\nPORTAL_SESSION_SECRET=${"session".repeat(6)}\n`;
 
 function fakeDocker(dir: string): { argvLog: string; envCopy: string } {
   const argvLog = join(dir, "docker-argv.log");
@@ -46,7 +51,8 @@ if (args[0] === "run") {
   console.log("cid");
   process.exit(0);
 }
-if (args[0] === "logs") { console.log("listening on :8080"); process.exit(0); }
+if (args[0] === "logs") { console.log("listening on :8080\\n[portal] public front door on http://localhost:8000"); process.exit(0); }
+if (args[0] === "volume" && args[1] === "ls") process.exit(0);
 if (args[0] === "volume") { console.error("No such volume"); process.exit(1); }
 if (args[0] === "inspect") {
   if (String(args[args.length - 1]).endsWith("-pg")) { console.error("No such object"); process.exit(1); }
@@ -75,7 +81,7 @@ test("docker up delivers secrets via a 0600 env-file, never on the docker argv",
       JSON.stringify({
         contract: 1,
         orgId: "sekrit",
-        publicUrl: "http://localhost:8080",
+        publicUrl: "http://localhost:8082",
         target: "docker",
         services: ["core", "slack"],
         plugins: [
@@ -85,19 +91,18 @@ test("docker up delivers secrets via a 0600 env-file, never on the docker argv",
             env: { LINEAR_REGION: "us", PLUG_TOKEN: "config-placeholder" },
             secrets: [{ name: "PLUG_TOKEN" }, { name: "EMPTY_TOKEN", required: false }],
           },
+          { name: "signer", image: "ghcr.io/acme/signer:1", coreAccess: false },
         ],
         sandbox: {
           app: "sekrit-sandboxes",
-          image:
-            "registry.fly.io/sekrit-sandboxes@sha256:1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a",
           env: { TZ: "UTC" },
           secretEnv: ["SB_TOKEN", "SLACK_BOT_TOKEN"],
         },
         securityScreen: {
-          backend: "proxy",
+          mode: "enforce",
+          classifier: "proxy",
           provider: "example-screen",
           endpoint: "https://screen.example.test/classify",
-          rollout: "enforce",
         },
         secretEnv: {
           core: {
@@ -108,13 +113,12 @@ test("docker up delivers secrets via a 0600 env-file, never on the docker argv",
         },
         env: {
           core: {
-            HARNESS: "pi",
             CORE_SIGNING_SECRET: "config-placeholder",
             DATABASE_URL: "postgres://config/placeholder",
             PUBLIC_API_URL: "https://config-placeholder.invalid",
             FLY_RESIDENT_ENV_SB_TOKEN: "config-placeholder",
           },
-          slack: { WEB_UI_PUBLIC_URL: "http://folded.example.com/web-ui", CORE_SIGNING_SECRET: "config-placeholder" },
+          slack: { PUBLIC_WEB_URL: "http://folded.example.com/web-ui", CORE_SIGNING_SECRET: "config-placeholder" },
         },
       }),
     );
@@ -126,7 +130,7 @@ test("docker up delivers secrets via a 0600 env-file, never on the docker argv",
           .map(([k, v]) => `${k}=${v}`),
         "ANTHROPIC_API_KEY=",
         "EMPTY_TOKEN=",
-        "HARNESS=pi",
+        "STRAY_KEY=1",
       ].join("\n"),
     );
     const fake = fakeDocker(dir);
@@ -149,20 +153,27 @@ test("docker up delivers secrets via a 0600 env-file, never on the docker argv",
     );
     assert.ok(!argv.includes("config-placeholder"), "non-secret config env cannot shadow or expose secret values");
     assert.ok(argv.includes("--env-file"), "secrets travel via --env-file");
-    assert.ok(argv.includes("FLY_SANDBOX_APP_NAME=sekrit-sandboxes"), "non-secret env still flows as -e");
     assert.ok(argv.includes("FLY_RESIDENT_ENV_TZ=UTC"), "sandbox.env literals are not secrets");
     assert.ok(argv.includes("LINEAR_REGION=us"), "undeclared plugin env still flows as -e");
-    assert.ok(argv.includes("SECURITY_SCREEN_BACKEND=proxy"));
+    const signerArgs = argv
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as string[])
+      .find((args) => args.includes("qm-sekrit-signer"));
+    assert.ok(signerArgs, "coreless plugin starts");
+    assert.ok(!signerArgs.includes("CORE_API_URL=http://core:8080"), "coreless plugin gets no core endpoint");
+    assert.ok(!signerArgs.includes("--env-file"), "coreless plugin gets no source-auth secret");
+    assert.ok(argv.includes("SECURITY_SCREEN_CLASSIFIER=proxy"));
     assert.ok(argv.includes("SECURITY_SCREEN_PROXY_PROVIDER=example-screen"));
     assert.ok(argv.includes("SECURITY_SCREEN_PROXY_ENDPOINT=https://screen.example.test/classify"));
-    assert.ok(argv.includes("SECURITY_SCREEN_PROXY_ROLLOUT=enforce"));
+    assert.ok(argv.includes("SECURITY_SCREEN=enforce"));
 
     assert.ok(
-      argv.includes("WEB_UI_PUBLIC_URL=http://folded.example.com/web-ui"),
+      argv.includes("PUBLIC_WEB_URL=http://folded.example.com/web-ui"),
       "virtual-service env folds into the core env",
     );
     assert.ok(
-      lines.some((l) => /\.env keys not forwarded/.test(l) && l.includes("HARNESS")),
+      lines.some((l) => /\.env keys not forwarded/.test(l) && l.includes("STRAY_KEY")),
       "unforwarded .env keys are warned about",
     );
     assert.ok(
@@ -252,14 +263,14 @@ test(
         JSON.stringify({
           contract: 1,
           orgId: "sekritpg",
-          publicUrl: "http://localhost:8080",
+          publicUrl: "http://localhost:8082",
           target: "docker",
           services: ["core"],
         }),
       );
       writeFileSync(
         join(dir, ".env"),
-        `CAPABILITY_SECRET=capability-sign\nCONNECTOR_SECRET_KEY=${"connector-key".repeat(3)}\nCORE_SIGNING_SECRET=${"core-sign".repeat(4)}\nPORTAL_IDENTITY_SECRET=portal-sign\nSKILL_SIGNING_SECRET=${"skill-sign".repeat(4)}\n`,
+        `PUBLIC_API_URL=http://localhost:8080\nCAPABILITY_SECRET=capability-sign\nCONNECTOR_SECRET_KEY=${"connector-key".repeat(3)}\nCORE_SIGNING_SECRET=${"core-sign".repeat(4)}\nPORTAL_IDENTITY_SECRET=portal-sign\nSKILL_SIGNING_SECRET=${"skill-sign".repeat(4)}\n${PORTAL_SIGN_IN}`,
       );
       const fake = fakeDocker(dir);
       process.env.PATH = `${dir}:${priorPath}`;
@@ -316,7 +327,7 @@ test(
         JSON.stringify({
           contract: 1,
           orgId: "sekritgate",
-          publicUrl: "http://localhost:8080",
+          publicUrl: "http://localhost:8082",
           target: "docker",
           services: ["core", "slack"],
         }),
@@ -365,14 +376,14 @@ test(
         JSON.stringify({
           contract: 1,
           orgId: "sekritnl",
-          publicUrl: "http://localhost:8080",
+          publicUrl: "http://localhost:8082",
           target: "docker",
           services: ["core"],
         }),
       );
       writeFileSync(
         join(dir, ".env"),
-        `CAPABILITY_SECRET=capability\nCONNECTOR_SECRET_KEY=${"connector".repeat(4)}\nPORTAL_IDENTITY_SECRET=identity\nSKILL_SIGNING_SECRET=${"ok".repeat(16)}\n`,
+        `PUBLIC_API_URL=http://localhost:8080\nCAPABILITY_SECRET=capability\nCONNECTOR_SECRET_KEY=${"connector".repeat(4)}\nPORTAL_IDENTITY_SECRET=identity\nSKILL_SIGNING_SECRET=${"ok".repeat(16)}\n${PORTAL_SIGN_IN}`,
       );
       fakeDocker(dir);
       process.env.PATH = `${dir}:${priorPath}`;

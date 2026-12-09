@@ -1,7 +1,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { die, note, ok } from "../log.ts";
-import { envNum, gitTopLevel, spawnBackground, stopPid, tail, waitForLog, which } from "../util.ts";
+import { envNum, gitTopLevel, runInherit, spawnBackground, stopPid, tail, waitForLog, which } from "../util.ts";
 import { serviceDef } from "../services.ts";
 
 const ciDir = (root: string): string => join(root, process.env.CI_INSTANCE_DIR ?? ".ci-instance");
@@ -41,6 +41,8 @@ function requireEnv(): void {
     );
   }
   if (!process.env.CORE_SIGNING_SECRET) die("CORE_SIGNING_SECRET required");
+  if (!process.env.CONNECTOR_SECRET_KEY) die("CONNECTOR_SECRET_KEY required");
+  if (!process.env.DATABASE_URL) die("DATABASE_URL required (a Postgres database for the CI instance)");
 }
 
 function requireDeps(root: string): void {
@@ -58,13 +60,14 @@ export async function devCiUp(): Promise<void> {
   const root = gitTopLevel();
   requireEnv();
   requireDeps(root);
+  runInherit("npm", ["run", "build:connector-sdk"], { cwd: root });
 
   const dir = ciDir(root);
   mkdirSync(dir, { recursive: true });
   for (const f of ["core.log", "tunnel.log"]) writeFileSync(join(dir, f), "");
   const port = ciPort();
 
-  const overlay: Record<string, string> = { HARNESS: process.env.HARNESS ?? "pi" };
+  const overlay: Record<string, string> = {};
   if (process.env.SLACK_EVENTS_MODE === "http" && !process.env.SLACK_EVENTS_PORT) {
     overlay.SLACK_EVENTS_PORT = String(port + 1);
   }
@@ -86,9 +89,9 @@ export async function devCiUp(): Promise<void> {
   const baseEnv = { ...process.env, ...overlay } as NodeJS.ProcessEnv;
 
   const coreLog = join(dir, "core.log");
-  const corePid = spawnBackground(process.execPath, [...serviceDef("core").dev.entry], {
+  const corePid = spawnBackground(process.execPath, [...serviceDef("core").dev!.entry], {
     cwd: root,
-    env: { ...baseEnv, ORG_ID: "acme", SESSION_STORE: "memory", PORT: String(port) },
+    env: { ...baseEnv, ORG_ID: "acme", PORT: String(port) },
     logFile: coreLog,
   });
   writePid(dir, "core", corePid);

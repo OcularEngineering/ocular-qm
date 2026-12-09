@@ -1,7 +1,18 @@
 import { html, nothing, type TemplateResult } from "lit";
-import { fetchRuntimeConfig, updateRuntimeConfig, type RuntimeConfig } from "./core-bridge";
-import { runtimeModelOptions, type ModelOption } from "./model-options";
-import { fieldSelect } from "./ui";
+import { getRuntimeConfig, type RuntimeConfig } from "./runtime-config-cache.ts";
+import { loadRuntimeConfig, saveRuntimeConfig, subscribeRuntimeConfig } from "./runtime-config-store";
+import { defaultEffortForModel, runtimeModelOptions, type EffortLevel, type ModelOption } from "./model-options";
+import { createModelPicker } from "./model-picker";
+import {
+  loadoutActions,
+  loadLoadout,
+  saveLoadout,
+  reconcileLoadout,
+  upsertLoadout,
+  effortLevelsForModel,
+  type LoadoutEntry,
+} from "./composer-loadout";
+import { modelSupportsFastMode } from "./pi-models";
 import { errMessage } from "../../chassis/src/errors";
 
 const INHERIT = "";
@@ -10,20 +21,35 @@ export const contextModelState = {
   scope: null as string | null,
   loading: false,
   saving: false,
-  config: null as RuntimeConfig | null,
+  pending: null as string | null,
+  pendingEffort: null as string | null,
+  pendingFast: null as boolean | null,
+  get config(): RuntimeConfig | null {
+    return getRuntimeConfig(contextModelState.scope);
+  },
   notice: "",
-  noticeKind: "" as "" | "saved" | "error",
+  noticeKind: "" as "" | "error",
 };
 
+let picker: ReturnType<typeof createModelPicker<void>> | undefined;
+let pickerState = { openMenu: null as string | null, menuQuery: "", effortLevel: "auto" as EffortLevel };
 let loadSeq = 0;
+let unsubscribeRuntime: (() => void) | undefined;
 let redraw: () => void = () => {};
 
 export function resetContextModel(): void {
+  picker?.dispose();
+  picker = undefined;
+  pickerState = { openMenu: null, menuQuery: "", effortLevel: "auto" };
   loadSeq += 1;
+  unsubscribeRuntime?.();
+  unsubscribeRuntime = undefined;
   contextModelState.scope = null;
   contextModelState.loading = false;
   contextModelState.saving = false;
-  contextModelState.config = null;
+  contextModelState.pending = null;
+  contextModelState.pendingEffort = null;
+  contextModelState.pendingFast = null;
   contextModelState.notice = "";
   contextModelState.noticeKind = "";
 }
@@ -35,9 +61,12 @@ export async function loadContextModel(scopeId: string, onChange: () => void): P
   const seq = ++loadSeq;
   contextModelState.scope = scopeId;
   contextModelState.loading = true;
-  const config = await fetchRuntimeConfig(scopeId);
+  unsubscribeRuntime = subscribeRuntimeConfig(scopeId, () => {
+    contextModelState.loading = false;
+    redraw();
+  });
+  const config = await loadRuntimeConfig(scopeId);
   if (seq !== loadSeq) return;
-  contextModelState.config = config;
   contextModelState.loading = false;
   if (!config) {
     contextModelState.notice = "Couldn't load this project's model.";
@@ -47,51 +76,111 @@ export async function loadContextModel(scopeId: string, onChange: () => void): P
 }
 
 function optionsFor(config: RuntimeConfig): ModelOption[] {
-  return runtimeModelOptions(config.approvedHarnesses, config.modelsByHarness, config.modelCatalog);
+  return runtimeModelOptions(config.models, config.modelCatalog);
 }
 
-function optionLabel(option: ModelOption, multiHarness: boolean): string {
-  return multiHarness ? `${option.harnessLabel} · ${option.label}` : option.label;
-}
-
-function labelForRuntime(config: RuntimeConfig, runtime: { harnessId: string; modelId: string }): string {
-  const options = optionsFor(config);
-  const multiHarness = new Set(options.map((o) => o.harnessId)).size > 1;
-  const match = options.find((o) => o.value === `${runtime.harnessId}:${runtime.modelId}`);
-  return match ? optionLabel(match, multiHarness) : runtime.modelId;
+function labelForRuntime(config: RuntimeConfig, runtime: { modelId: string }): string {
+  return optionsFor(config).find((o) => o.value === runtime.modelId)?.label ?? runtime.modelId;
 }
 
 function selectedValue(config: RuntimeConfig): string {
-  return config.scopeOverride ? `${config.scopeOverride.harnessId}:${config.scopeOverride.modelId}` : INHERIT;
+  return config.scopeOverride ? config.scopeOverride.modelId : INHERIT;
 }
 
-async function choose(scope: string, value: string): Promise<void> {
+function selectedEffort(config: RuntimeConfig): string {
+  return (
+    config.effective.effortLevel ??
+    defaultEffortForModel(optionsFor(config).find((option) => option.value === config.effective.modelId)?.model)
+  );
+}
+
+async function choose(scope: string, value: string, effort?: string, fast = false): Promise<void> {
   if (contextModelState.saving) return;
   const seq = loadSeq;
+  const restoreFocus = document.activeElement?.closest(".context-model .loadout-control") !== null;
   contextModelState.saving = true;
+  contextModelState.pending = value;
+  contextModelState.pendingEffort = effort ?? null;
+  contextModelState.pendingFast = fast;
+  picker?.resetSection();
   contextModelState.notice = "";
   contextModelState.noticeKind = "";
   redraw();
   try {
-    const sep = value.indexOf(":");
-    const config = await updateRuntimeConfig(
+    const model = contextModelState.config
+      ? optionsFor(contextModelState.config).find((option) => option.value === value)?.model
+      : undefined;
+    await saveRuntimeConfig(
       scope,
-      value === INHERIT ? { inherit: true } : { harnessId: value.slice(0, sep), modelId: value.slice(sep + 1) },
+      value === INHERIT
+        ? { inherit: true }
+        : {
+            modelId: value,
+            fastMode: fast && modelSupportsFastMode(scope, value),
+            ...(effort && effortLevelsForModel(model).some((o) => o.value === effort) ? { effortLevel: effort } : {}),
+          },
     );
     if (seq !== loadSeq) return;
-    contextModelState.config = config;
-    contextModelState.notice = `Saved — new conversations here run on ${labelForRuntime(config, config.effective)}.`;
-    contextModelState.noticeKind = "saved";
   } catch (e) {
     if (seq !== loadSeq) return;
-    contextModelState.notice = errMessage(e, "Couldn't change the model — try again.");
+    contextModelState.notice = errMessage(e, "Couldn't change the model. Try again.");
     contextModelState.noticeKind = "error";
   } finally {
     if (seq === loadSeq) {
       contextModelState.saving = false;
+      contextModelState.pending = null;
+      contextModelState.pendingEffort = null;
+      contextModelState.pendingFast = null;
       redraw();
+      if (restoreFocus)
+        requestAnimationFrame(() => {
+          if (seq === loadSeq && document.activeElement === document.body)
+            document.querySelector<HTMLButtonElement>(".context-model .loadout-button")?.focus();
+        });
     }
   }
+}
+
+function activeEntry(config: RuntimeConfig): LoadoutEntry {
+  return {
+    value: contextModelState.pending || config.effective.modelId,
+    effort: (contextModelState.pendingEffort ?? selectedEffort(config)) as EffortLevel,
+    fast: contextModelState.pendingFast ?? config.effective.fastMode === true,
+  };
+}
+
+function contextPicker(scopeId: string) {
+  const current = () => activeEntry(contextModelState.config!);
+  const options = () => optionsFor(contextModelState.config!);
+  const actions = loadoutActions(
+    options,
+    current,
+    (_, entry) => {
+      if (!contextModelState.saving) void choose(scopeId, entry.value, entry.effort, entry.fast);
+    },
+    (modelId) => modelSupportsFastMode(scopeId, modelId),
+  );
+  return createModelPicker<void>({
+    host: () => document.querySelector<HTMLElement>(".context-model"),
+    redraw: () => redraw(),
+    scopeKey: () => scopeId,
+    state: pickerState,
+    presets: {
+      entries: () => reconcileLoadout(loadLoadout(), options(), current()),
+      save: saveLoadout,
+      add: (option) => {
+        const entry = { value: option.value, effort: defaultEffortForModel(option.model), fast: false };
+        saveLoadout(upsertLoadout(reconcileLoadout(loadLoadout(), options(), current()), entry));
+        pickerState.menuQuery = "";
+        actions.apply(entry);
+      },
+    },
+    activeEntry: current,
+    ...actions,
+    effectiveFastMode: () => current().fast,
+    changeDefault: () => choose(scopeId, INHERIT),
+    showDefaultAction: false,
+  });
 }
 
 export function contextModelSection(scopeId: string): TemplateResult | typeof nothing {
@@ -108,46 +197,18 @@ export function contextModelSection(scopeId: string): TemplateResult | typeof no
       <span class="context-model-status error" aria-live="polite">${contextModelState.notice}</span>
     </section>`;
   const options = optionsFor(config);
-  const multiHarness = new Set(options.map((o) => o.harnessId)).size > 1;
-  const selected = selectedValue(config);
-  const stalePin = selected !== INHERIT && !options.some((o) => o.value === selected);
-  const isSlack = scopeId.startsWith("channel:");
+  const active = activeEntry(config);
+  const option = options.find((option) => option.value === active.value);
+  const stalePin = config.scopeOverride && !options.some((option) => option.value === selectedValue(config));
+  pickerState.effortLevel = active.effort;
+  picker ??= contextPicker(scopeId);
+  picker.place();
   return html`
     <section class="context-panel context-model" aria-labelledby="context-model-title">
-      <div class="context-panel-heading">
-        <div>
-          <h2 class="context-panel-title" id="context-model-title">Model</h2>
-          <p class="context-panel-copy">The model every conversation here starts on.</p>
-        </div>
-      </div>
-      ${fieldSelect({
-        id: "context-model-select",
-        className: "context-model-select",
-        focusKey: "context-model",
-        ariaLabel: "Default model for this project",
-        disabled: contextModelState.saving,
-        value: selected,
-        onChange: (value) => void choose(scopeId, value),
-        options: [
-          html`<option value=${INHERIT}>Org default (${labelForRuntime(config, config.orgDefault)})</option>`,
-          ...options.map((o) => html`<option value=${o.value}>${optionLabel(o, multiHarness)}</option>`),
-          ...(stalePin
-            ? [
-                html`<option value=${selected}>
-                  ${labelForRuntime(config, config.scopeOverride!)} — no longer offered
-                </option>`,
-              ]
-            : []),
-        ],
-      })}
-      <p class="context-model-hint">
-        ${
-          selected === INHERIT
-            ? "Following the org default — it changes when the org's does."
-            : "Pinned for this project. Anyone in a chat can still pick a different model for that conversation."
-        }
-        ${isSlack ? " The pinned Slack header (when enabled below) names this model." : ""}
-      </p>
+      <h2 class="context-panel-title" id="context-model-title">Model</h2>
+      ${stalePin ? html`<span class="context-model-status">${labelForRuntime(config, config.scopeOverride!)} (no longer offered)</span>` : nothing}
+      ${!option && !stalePin ? html`<span class="context-model-status">${labelForRuntime(config, config.effective)} (no longer offered)</span>` : nothing}
+      ${picker.render(undefined, option, contextModelState.saving)}
       ${
         contextModelState.notice
           ? html`<span

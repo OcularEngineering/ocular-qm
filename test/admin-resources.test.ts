@@ -1,4 +1,5 @@
 import "./support/auto-fake-sprites.ts";
+import { testTenant } from "./support/test-tenant.ts";
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -7,13 +8,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import { createInsecureTestServer } from "../src/api/server.ts";
-import { buildApp, type BuiltApp } from "../src/wiring.ts";
+import { type Core } from "../src/wiring.ts";
+import { buildApp, testCore } from "./support/build-app.ts";
 import { testConfig } from "./support/test-config.ts";
 import { ADMIN_RESOURCES } from "../src/api/routes/admin-resources.ts";
+import { personalScope } from "../src/types.ts";
 
 const ADMIN = { "content-type": "application/json", "x-admin-actor": "admin-alice@default-org" };
 
-function brokeredLayer(): string {
+function credentialLayer(): string {
   const dir = mkdtempSync(join(tmpdir(), "admin-res-layer-"));
   mkdirSync(join(dir, "tools/acmecli"), { recursive: true });
   writeFileSync(
@@ -24,37 +27,79 @@ function brokeredLayer(): string {
         check: "acmecli me",
         reauth: "acmecli login --use-device-code",
         credentialPaths: [{ path: ".acmecli", kind: "directory" }],
-        broker: {
-          kind: "aws-role",
-          roleArnEnv: "TEST_BROKER_ROLE_ARN",
-          region: "us-west-2",
-          sessionActions: ["execute-api:Invoke"],
-        },
       },
     }),
   );
   return dir;
 }
 
-function start(harnessId = "pi"): { base: string; built: BuiltApp; close: () => Promise<void> } {
+function start(withLayer = true): { base: string; built: Core; close: () => Promise<void> } {
   const built = buildApp(
-    testConfig({ dataDir: mkdtempSync(join(tmpdir(), "admin-res-")), deploymentLayerDir: brokeredLayer() }),
+    testConfig({
+      dataDir: mkdtempSync(join(tmpdir(), "admin-res-")),
+      ...(withLayer ? { deploymentLayerDir: credentialLayer() } : {}),
+    }),
   );
-  const server = createInsecureTestServer(built.app, {
-    config: built.config,
-    admin: built.admin,
-    auditLog: built.auditLog,
-    acl: built.acl,
-    serviceCreds: built.serviceCreds,
-    deviceFlowCutover: built.deviceFlowCutover,
-    brokeredServices: () => built.brokeredTools.map((tool) => tool.service),
-    channelPolicy: built.channelPolicy,
-    harnessId,
-  });
+  const server = createInsecureTestServer(built.app, testCore(built));
   server.listen(0);
   const base = `http://localhost:${(server.address() as AddressInfo).port}`;
   return { base, built, close: () => new Promise<void>((r) => server.close(() => r())) };
 }
+
+test("security flags are visible to an org admin", async () => {
+  const srv = start();
+  try {
+    srv.built.auditLog.record(testTenant, {
+      at: 123,
+      principalId: "U1",
+      action: "security_posture.flagged",
+      resource: "slack",
+      scopeLabel: "channel:C1",
+      status: "pending_approval",
+      detail: JSON.stringify({ cause: "strict-verdict", source: ["overheard"] }),
+    });
+    const flags = await fetch(`${srv.base}/v1/admin/security/flags?limit=1`, { headers: ADMIN });
+    assert.equal(flags.status, 200);
+    assert.deepEqual((await flags.json()) as unknown, {
+      flags: [
+        {
+          at: 123,
+          principal: "U1",
+          scope: "channel:C1",
+          surface: "slack",
+          detail: '{"cause":"strict-verdict","source":["overheard"]}',
+        },
+      ],
+    });
+  } finally {
+    await srv.close();
+  }
+});
+
+test("security flags include quarantines and survive a busy audit log (#868)", async () => {
+  const srv = start();
+  try {
+    const rec = (at: number, action: string) =>
+      srv.built.auditLog.record(testTenant, {
+        at,
+        principalId: "U1",
+        action,
+        resource: "slack",
+        scopeLabel: "channel:C1",
+      });
+    rec(1, "security_posture.flagged");
+    rec(2, "security_posture.tool_result_quarantine");
+    for (let i = 0; i < 201; i++) rec(10 + i, "tool.call");
+    const r = await fetch(`${srv.base}/v1/admin/security/flags`, { headers: ADMIN });
+    const body = (await r.json()) as { flags: { at: number }[] };
+    assert.deepEqual(
+      body.flags.map((f) => f.at),
+      [2, 1],
+    );
+  } finally {
+    await srv.close();
+  }
+});
 
 test("GET /v1/admin/resources returns a manifest entry for every registered resource", async () => {
   const srv = start();
@@ -72,68 +117,10 @@ test("GET /v1/admin/resources returns a manifest entry for every registered reso
     assert.equal(byId.get("base-model")?.target, "any");
     assert.ok((byId.get("base-model")?.enumValues?.length ?? 0) > 0);
     assert.deepEqual(byId.get("security-posture")?.enumValues, ["dangerous", "auto", "strict"]);
+    assert.deepEqual(byId.get("sharing-posture")?.enumValues, ["isolated", "open"]);
     assert.equal(byId.get("service-credentials")?.target, "org");
     assert.equal(byId.get("service-credentials")?.secret, true);
     assert.equal(byId.has("import"), false);
-  } finally {
-    await srv.close();
-  }
-});
-
-test("turn wall-clock governance validates, round-trips, clears, and is org-admin-only", async () => {
-  const srv = start();
-  const url = `${srv.base}/v1/admin/scopes/org:default-org/turn-wall-clock`;
-  try {
-    assert.equal(
-      (
-        await fetch(url, {
-          method: "PUT",
-          headers: { "content-type": "application/json", "x-admin-actor": "nobody@default-org" },
-          body: JSON.stringify({ sec: 60 }),
-        })
-      ).status,
-      403,
-    );
-    assert.equal(
-      (
-        await fetch(`${srv.base}/v1/admin/scopes/channel:C1/turn-wall-clock`, {
-          method: "PUT",
-          headers: ADMIN,
-          body: JSON.stringify({ sec: 60 }),
-        })
-      ).status,
-      400,
-    );
-    for (const sec of [59, 86_401, 60.5, "nope"]) {
-      assert.equal((await fetch(url, { method: "PUT", headers: ADMIN, body: JSON.stringify({ sec }) })).status, 400);
-    }
-    assert.equal(
-      (await fetch(url, { method: "PUT", headers: ADMIN, body: JSON.stringify({ sec: "120" }) })).status,
-      200,
-    );
-    let body = (await (await fetch(`${srv.base}/v1/admin/scopes/org:default-org`, { headers: ADMIN })).json()) as {
-      turnWallClockSec: number | null;
-    };
-    assert.equal(body.turnWallClockSec, 120);
-    assert.equal((await fetch(url, { method: "PUT", headers: ADMIN, body: JSON.stringify({ sec: 0 }) })).status, 200);
-    body = (await (await fetch(`${srv.base}/v1/admin/scopes/org:default-org`, { headers: ADMIN })).json()) as {
-      turnWallClockSec: number | null;
-    };
-    assert.equal(body.turnWallClockSec, 0);
-    assert.equal((await fetch(url, { method: "PUT", headers: ADMIN, body: JSON.stringify({ sec: "" }) })).status, 200);
-    body = (await (await fetch(`${srv.base}/v1/admin/scopes/org:default-org`, { headers: ADMIN })).json()) as {
-      turnWallClockSec: number | null;
-    };
-    assert.equal(body.turnWallClockSec, null);
-    assert.equal((await fetch(url, { method: "PUT", headers: ADMIN, body: JSON.stringify({ sec: 120 }) })).status, 200);
-    assert.equal(
-      (await fetch(url, { method: "PUT", headers: ADMIN, body: JSON.stringify({ sec: "  " }) })).status,
-      200,
-    );
-    body = (await (await fetch(`${srv.base}/v1/admin/scopes/org:default-org`, { headers: ADMIN })).json()) as {
-      turnWallClockSec: number | null;
-    };
-    assert.equal(body.turnWallClockSec, null);
   } finally {
     await srv.close();
   }
@@ -192,7 +179,7 @@ test("branding governance validates, round-trips through surface-config, clears,
     ).json()) as { branding?: { accent?: string; orgName?: string } };
     assert.equal(readBack.branding?.accent, "#6366f1");
     assert.equal(readBack.branding?.orgName, "Acme Corp");
-    assert.deepEqual(await surfaceBranding(), { accent: "#6366f1", mark: "Q", selfLabel: "qm" });
+    assert.deepEqual(await surfaceBranding(), { orgName: "Acme Corp", accent: "#6366f1", mark: "Q", selfLabel: "qm" });
     assert.equal(
       (await fetch(url, { method: "PUT", headers: ADMIN, body: JSON.stringify({ mark: "<b>xy" }) })).status,
       200,
@@ -214,60 +201,29 @@ test("branding governance validates, round-trips through surface-config, clears,
   }
 });
 
-test("surface-config filters persisted model choices to the active native harness", async () => {
-  const srv = start("codex");
-  try {
-    srv.built.config.setBaseModel("org:default-org", "claude-opus-4-8");
-    srv.built.config.setWebuiModels("org:default-org", ["claude-opus-4-8", "gpt-5.6-sol"]);
-    const response = await fetch(`${srv.base}/v1/surface-config`);
-    const config = (await response.json()) as { harnessId: string; baseModel: string; webuiModels: string[] };
-    assert.equal(config.harnessId, "codex");
-    assert.equal(config.baseModel, "gpt-5.6-sol");
-    assert.deepEqual(config.webuiModels, ["gpt-5.6-sol"]);
-  } finally {
-    await srv.close();
-  }
-});
-
 test("runtime-config lets a person set, keep, and inherit an approved personal runtime", async () => {
-  const srv = start("pi");
+  const srv = start();
   try {
-    srv.built.config.setApprovedHarnesses(["pi", "codex", "claude"]);
-    srv.built.config.setWebuiModels("org:default-org", ["claude-sonnet-4-6", "gpt-5.5"]);
-    srv.built.config.setRuntimeSelection("org:default-org", { harnessId: "pi", modelId: "claude-opus-4-8" });
-    await srv.built.config.flushScope("org:default-org");
+    await srv.built.modelCredentials.set("openai", "test-openai-key", "admin");
+    await srv.built.config.setWebuiModels("org:default-org", ["claude-sonnet-4-6", "claude-opus-4-8", "gpt-5.5"]);
+    await srv.built.config.setRuntimeSelection("org:default-org", { modelId: "claude-opus-4-8" });
     const url = `${srv.base}/v1/runtime-config?principalId=alice&scopeId=personal:alice`;
 
     const initial = (await fetch(url).then((r) => r.json())) as {
-      effective: { harnessId: string };
+      effective: { modelId: string };
       scopeOverride: unknown;
-      modelsByHarness: Record<string, string[]>;
+      models: string[];
     };
-    assert.equal(initial.effective.harnessId, "pi");
+    assert.equal(initial.effective.modelId, "claude-opus-4-8");
     assert.equal(initial.scopeOverride, null);
-    assert.deepEqual(initial.modelsByHarness.claude, ["claude-sonnet-4-6"]);
-    assert.deepEqual(initial.modelsByHarness.codex, ["gpt-5.5"]);
-
-    const outsidePicker = await fetch(`${srv.base}/v1/runtime-config`, {
-      method: "PUT",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        principalId: "alice",
-        scopeId: "personal:alice",
-        harnessId: "claude",
-        modelId: "claude-haiku-4-5",
-      }),
-    });
-    assert.equal(outsidePicker.status, 400);
-    assert.equal(((await outsidePicker.json()) as { error: string }).error, "model_not_enabled");
+    assert.deepEqual(initial.models, ["claude-sonnet-4-6", "claude-opus-4-8", "gpt-5.5"]);
 
     const set = await fetch(`${srv.base}/v1/runtime-config`, {
       method: "PUT",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         principalId: "alice",
-        scopeId: "personal:alice",
-        harnessId: "codex",
+        scopeId: personalScope("alice"),
         modelId: "gpt-5.5",
         effortLevel: "low",
         fastMode: true,
@@ -275,49 +231,62 @@ test("runtime-config lets a person set, keep, and inherit an approved personal r
     });
     assert.equal(set.status, 200);
     const selected = (await set.json()) as {
-      effective: { harnessId: string; effortLevel: string; fastMode: boolean };
+      effective: { modelId: string; effortLevel: string; fastMode: boolean };
     };
     assert.deepEqual(selected.effective, {
-      harnessId: "codex",
       modelId: "gpt-5.5",
       effortLevel: "low",
       fastMode: false,
     });
 
-    srv.built.config.setRuntimeSelection("org:default-org", { harnessId: "claude", modelId: "claude-opus-4-8" });
-    await srv.built.config.flushScope("org:default-org");
+    await srv.built.config.setRuntimeSelection("org:default-org", { modelId: "claude-sonnet-4-6" });
     assert.equal(((await fetch(url).then((r) => r.json())) as { upgradeAvailable: boolean }).upgradeAvailable, true);
 
     const keep = await fetch(`${srv.base}/v1/runtime-config`, {
       method: "PUT",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ principalId: "alice", scopeId: "personal:alice", keep: true }),
+      body: JSON.stringify({ principalId: "alice", scopeId: personalScope("alice"), keep: true }),
     });
     assert.equal(((await keep.json()) as { upgradeAvailable: boolean }).upgradeAvailable, false);
 
     const inherit = await fetch(`${srv.base}/v1/runtime-config`, {
       method: "PUT",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ principalId: "alice", scopeId: "personal:alice", inherit: true }),
+      body: JSON.stringify({ principalId: "alice", scopeId: personalScope("alice"), inherit: true }),
     });
-    const inherited = (await inherit.json()) as { effective: { harnessId: string }; scopeOverride: unknown };
-    assert.equal(inherited.effective.harnessId, "claude");
+    const inherited = (await inherit.json()) as { effective: { modelId: string }; scopeOverride: unknown };
+    assert.equal(inherited.effective.modelId, "claude-sonnet-4-6");
     assert.equal(inherited.scopeOverride, null);
 
-    srv.built.config.setBaseModel("personal:alice", "claude-sonnet-4-6");
-    await srv.built.config.flushScope("personal:alice");
+    await srv.built.config.setBaseModel(personalScope("alice"), "claude-sonnet-4-6");
     assert.equal(((await fetch(url).then((r) => r.json())) as { upgradeAvailable: boolean }).upgradeAvailable, true);
     const keepLegacy = await fetch(`${srv.base}/v1/runtime-config`, {
       method: "PUT",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ principalId: "alice", scopeId: "personal:alice", keep: true }),
+      body: JSON.stringify({ principalId: "alice", scopeId: personalScope("alice"), keep: true }),
     });
     const keptLegacy = (await keepLegacy.json()) as {
       upgradeAvailable: boolean;
-      scopeOverride: { harnessId: string; modelId: string };
+      scopeOverride: { modelId: string };
     };
     assert.equal(keptLegacy.upgradeAvailable, false);
-    assert.deepEqual(keptLegacy.scopeOverride, { harnessId: "pi", modelId: "claude-sonnet-4-6", orgRevision: 2 });
+    assert.deepEqual(keptLegacy.scopeOverride, { modelId: "claude-sonnet-4-6", orgRevision: 2 });
+
+    await srv.built.config.setRuntimeSelection(personalScope("alice"), null);
+    await srv.built.config.setBaseModel(personalScope("alice"), "claude-sonnet-4-6");
+    const config = srv.built.config;
+    const picker = config.getWebuiModelsDurable;
+    config.getWebuiModelsDurable = async (id) => {
+      config.getWebuiModelsDurable = picker;
+      await config.setRuntimeSelection(personalScope("alice"), { modelId: "gpt-5.5" });
+      return picker(id);
+    };
+    const racedKeep = await fetch(`${srv.base}/v1/runtime-config`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ principalId: "alice", scopeId: personalScope("alice"), keep: true }),
+    });
+    assert.equal(((await racedKeep.json()) as { scopeOverride: { modelId: string } }).scopeOverride.modelId, "gpt-5.5");
   } finally {
     await srv.close();
   }
@@ -370,59 +339,30 @@ test("a generic resource round-trips through the registry dispatch + read loop",
   }
 });
 
-test("device-flow cutover is scope-specific, audited, and reverses without deleting records", async () => {
+test("feature flag table changes one scope live without restart", async () => {
   const srv = start();
   try {
-    const scope = "channel:C1";
-    const endpoint = `${srv.base}/v1/admin/scopes/${encodeURIComponent(scope)}/device-flow-cutover`;
-    const prefer = await fetch(endpoint, {
+    const endpoint = `${srv.base}/v1/admin/scopes/org:default-org/feature-flags`;
+    assert.equal(await srv.built.featureFlags.enabled("inbox_loops", "channel:C1"), false);
+    const enable = await fetch(endpoint, {
       method: "PUT",
       headers: ADMIN,
-      body: JSON.stringify({ service: "acmecli", mode: "prefer_ephemeral" }),
+      body: JSON.stringify({ featureName: "inbox_loops", scopeId: "channel:C1", on: true }),
     });
-    assert.equal(prefer.status, 200);
-    assert.equal(await srv.built.deviceFlowCutover.resolve(scope, "acmecli"), "prefer_ephemeral");
-
-    const read = await fetch(`${srv.base}/v1/admin/scopes/${encodeURIComponent(scope)}`, { headers: ADMIN });
-    const body = (await read.json()) as {
-      deviceFlowCutover: { acmecli: { effective: string; configured: { updatedBy: string } } };
-    };
-    assert.equal(body.deviceFlowCutover.acmecli.effective, "prefer_ephemeral");
-    assert.equal(body.deviceFlowCutover.acmecli.configured.updatedBy, "admin-alice");
-
-    const unsupported = await fetch(endpoint, {
-      method: "PUT",
-      headers: ADMIN,
-      body: JSON.stringify({ service: "aws", mode: "ephemeral_only" }),
-    });
-    assert.equal(unsupported.status, 400);
-    assert.match(await unsupported.text(), /no isolated adapter/);
-
-    const rollback = await fetch(endpoint, {
-      method: "PUT",
-      headers: ADMIN,
-      body: JSON.stringify({ service: "acmecli", mode: "legacy" }),
-    });
-    assert.equal(rollback.status, 200);
-    assert.equal(await srv.built.deviceFlowCutover.resolve(scope, "acmecli"), "legacy");
-
-    await srv.built.deviceFlowCutover.set("org:default-org", "acmecli", "prefer_ephemeral", "admin-alice");
-    const inherit = await fetch(endpoint, {
-      method: "PUT",
-      headers: ADMIN,
-      body: JSON.stringify({ service: "acmecli", mode: "inherit" }),
-    });
-    assert.equal(inherit.status, 200);
-    assert.equal(await srv.built.deviceFlowCutover.get(scope, "acmecli"), null);
-    assert.equal(await srv.built.deviceFlowCutover.resolve(scope, "acmecli"), "prefer_ephemeral");
-    assert.ok((await srv.built.auditLog.events()).some((event) => event.action === "device-flow-cutover.update"));
-    assert.ok(
-      (await srv.built.auditLog.events()).some(
-        (event) =>
-          event.action === "credential.cutover.update" &&
-          event.resource === "acmecli:legacy/legacy->inherit/prefer_ephemeral",
-      ),
-    );
+    assert.equal(enable.status, 200);
+    assert.equal(await srv.built.featureFlags.enabled("inbox_loops", "channel:C1"), true);
+    assert.equal(await srv.built.featureFlags.enabled("inbox_loops", "channel:C2"), false);
+    const read = await fetch(`${srv.base}/v1/admin/scopes/org:default-org`, { headers: ADMIN });
+    const flags = (
+      (await read.json()) as {
+        featureFlags: Array<{ featureName: string; label: string; personalOnly?: boolean; enabledScopes: string[] }>;
+      }
+    ).featureFlags;
+    assert.deepEqual(flags.find((flag) => flag.featureName === "inbox_loops")?.enabledScopes, ["channel:C1"]);
+    const canvas = flags.find((flag) => flag.featureName === "ui_canvas");
+    assert.equal(canvas?.label, "UI canvas and UI state (agent code runs in the page)");
+    assert.equal(canvas?.personalOnly, true);
+    assert.deepEqual(canvas?.enabledScopes, []);
   } finally {
     await srv.close();
   }
@@ -449,6 +389,49 @@ test("security posture round-trips through durable scoped governance", async () 
       body: JSON.stringify({ posture: "YOLO" }),
     });
     assert.equal(invalid.status, 400);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("sharing posture round-trips through scoped governance with organization and room vetoes", async () => {
+  const srv = start();
+  try {
+    const org = "org:default-org";
+    const personal = personalScope("U1");
+    const room = "channel:C1";
+    const read = async (scope: string) => {
+      const response = await fetch(`${srv.base}/v1/admin/scopes/${scope}`, { headers: ADMIN });
+      assert.equal(response.status, 200);
+      return (await response.json()) as { sharingPosture: string };
+    };
+    const put = async (scope: string, posture: string) =>
+      fetch(`${srv.base}/v1/admin/scopes/${scope}/sharing-posture`, {
+        method: "PUT",
+        headers: ADMIN,
+        body: JSON.stringify({ posture }),
+      });
+
+    assert.equal((await read(org)).sharingPosture, "isolated");
+    assert.equal((await put(org, "open")).status, 200);
+    assert.equal((await read(room)).sharingPosture, "open");
+    assert.equal((await put(personal, "isolated")).status, 200);
+    assert.equal((await read(personal)).sharingPosture, "isolated");
+    assert.equal((await put(room, "isolated")).status, 200);
+    assert.equal((await read(room)).sharingPosture, "isolated");
+    assert.equal((await put(org, "isolated")).status, 200);
+    assert.equal((await put(room, "open")).status, 200);
+    assert.equal((await read(room)).sharingPosture, "isolated");
+    assert.equal((await put(org, "invalid")).status, 400);
+    const reset = await fetch(`${srv.base}/v1/admin/scopes/${room}/sharing-posture`, {
+      method: "PUT",
+      headers: ADMIN,
+      body: JSON.stringify({ inherit: true }),
+    });
+    assert.equal(reset.status, 200);
+    assert.equal(await srv.built.config.getSharingPostureOwnDurable(room), null);
+    assert.equal((await put(org, "open")).status, 200);
+    assert.equal((await read(room)).sharingPosture, "open");
   } finally {
     await srv.close();
   }
@@ -534,7 +517,58 @@ test("base-model is a sparse per-scope override: a channel pins its own model, e
   }
 });
 
-test("ambient-policy edits a channel's standing order and bot ledger through the registry", async () => {
+test("admin runtime saves reasoning level and fast mode with the default model", async () => {
+  const srv = start();
+  const url = `${srv.base}/v1/admin/scopes/org:default-org/runtime`;
+  try {
+    const saved = await fetch(url, {
+      method: "PUT",
+      headers: ADMIN,
+      body: JSON.stringify({ modelId: "claude-opus-5", effortLevel: "high", fastMode: true }),
+    });
+    assert.equal(saved.status, 200);
+    assert.deepEqual(await srv.built.config.getRuntimeSelectionDurable("org:default-org"), {
+      modelId: "claude-opus-5",
+      effortLevel: "high",
+      fastMode: true,
+      orgRevision: 1,
+      revision: 1,
+    });
+
+    const changedModel = await fetch(`${srv.base}/v1/admin/scopes/org:default-org/base-model`, {
+      method: "PUT",
+      headers: ADMIN,
+      body: JSON.stringify({ modelId: "claude-fable-5" }),
+    });
+    assert.equal(changedModel.status, 200);
+    assert.deepEqual(await srv.built.config.getRuntimeSelectionDurable("org:default-org"), {
+      modelId: "claude-fable-5",
+      effortLevel: "high",
+      fastMode: false,
+      orgRevision: 2,
+      revision: 2,
+    });
+
+    const unsupported = await fetch(url, {
+      method: "PUT",
+      headers: ADMIN,
+      body: JSON.stringify({ modelId: "claude-fable-5", effortLevel: "low", fastMode: true }),
+    });
+    assert.equal(unsupported.status, 200);
+    assert.equal((await srv.built.config.getRuntimeSelectionDurable("org:default-org"))?.fastMode, false);
+
+    for (const body of [
+      { modelId: "claude-opus-5", effortLevel: "extreme", fastMode: true },
+      { modelId: "claude-opus-5", effortLevel: "high", fastMode: "yes" },
+    ]) {
+      assert.equal((await fetch(url, { method: "PUT", headers: ADMIN, body: JSON.stringify(body) })).status, 400);
+    }
+  } finally {
+    await srv.close();
+  }
+});
+
+test("ambient-policy edits a channel's standing order and trigger bots through the registry", async () => {
   const srv = start();
   try {
     const org = (await (
@@ -544,7 +578,7 @@ test("ambient-policy edits a channel's standing order and bot ledger through the
     const empty = (await (await fetch(`${srv.base}/v1/admin/scopes/channel:C1`, { headers: ADMIN })).json()) as {
       ambientPolicy: { orders: string; bots: object; updatedAt: number };
     };
-    assert.deepEqual(empty.ambientPolicy, { orders: "", bots: {}, ambientEnabled: null, updatedAt: 0 });
+    assert.deepEqual(empty.ambientPolicy, { orders: "", bots: {}, otherBots: [], ambientEnabled: null, updatedAt: 0 });
 
     const badScope = await fetch(`${srv.base}/v1/admin/scopes/org:default-org/ambient-policy`, {
       method: "PUT",
@@ -552,43 +586,40 @@ test("ambient-policy edits a channel's standing order and bot ledger through the
       body: JSON.stringify({ orders: "x", bots: {} }),
     });
     assert.equal(badScope.status, 400);
-    const badMode = await fetch(`${srv.base}/v1/admin/scopes/channel:C1/ambient-policy`, {
+    const byName = await fetch(`${srv.base}/v1/admin/scopes/channel:C1/ambient-policy`, {
       method: "PUT",
       headers: ADMIN,
-      body: JSON.stringify({ orders: "", bots: { GitHub: { mode: "mute" } } }),
+      body: JSON.stringify({ orders: "", bots: { "GitHub App": {} } }),
     });
-    assert.equal(badMode.status, 400);
-    assert.match(((await badMode.json()) as { message: string }).message, /mode must be one of/);
-    const badHours = await fetch(`${srv.base}/v1/admin/scopes/channel:C1/ambient-policy`, {
+    assert.equal(byName.status, 400);
+    assert.match(((await byName.json()) as { message: string }).message, /bot IDs .*not names/);
+    const badName = await fetch(`${srv.base}/v1/admin/scopes/channel:C1/ambient-policy`, {
       method: "PUT",
       headers: ADMIN,
-      body: JSON.stringify({ orders: "", bots: { GitHub: { mode: "rollup", rollupHours: -2 } } }),
+      body: JSON.stringify({ orders: "", bots: { B01GH: { name: 7 } } }),
     });
-    assert.equal(badHours.status, 400);
-    const caseDup = await fetch(`${srv.base}/v1/admin/scopes/channel:C1/ambient-policy`, {
-      method: "PUT",
-      headers: ADMIN,
-      body: JSON.stringify({ orders: "", bots: { GitHub: { mode: "action" }, github: { mode: "ignore" } } }),
-    });
-    assert.equal(caseDup.status, 400);
-    assert.match(((await caseDup.json()) as { message: string }).message, /duplicate bot/i);
+    assert.equal(badName.status, 400);
 
+    await srv.built.surfaceCache.ingest([
+      { container: "C1", ts: "1.0", bot: true, botId: "B02LIN", authorName: "Linear", text: "issue moved" },
+    ]);
     const put = await fetch(`${srv.base}/v1/admin/scopes/channel:C1/ambient-policy`, {
       method: "PUT",
       headers: ADMIN,
-      body: '{"orders":"flag anything about the Q3 launch","bots":{"GitHub":{"mode":"rollup","rollupHours":24},"Linear":{"mode":"ignore"},"__proto__":{"mode":"ignore"}}}',
+      body: '{"orders":"flag anything about the Q3 launch","bots":{"B01GH":{"name":"GitHub"},"U03BOT":{}}}',
     });
     assert.equal(put.status, 200);
     const got = (await (await fetch(`${srv.base}/v1/admin/scopes/channel:C1`, { headers: ADMIN })).json()) as {
-      ambientPolicy: { orders: string; bots: object; updatedAt: number };
+      ambientPolicy: { orders: string; bots: object; otherBots: object; updatedAt: number };
     };
     const stored = await srv.built.channelPolicy.get("C1");
     assert.equal(got.ambientPolicy.orders, "flag anything about the Q3 launch");
-    assert.deepEqual(Object.keys(got.ambientPolicy.bots).sort(), ["GitHub", "Linear", "__proto__"]);
+    assert.deepEqual(got.ambientPolicy.bots, { B01GH: { name: "GitHub" }, U03BOT: {} });
+    assert.deepEqual(got.ambientPolicy.otherBots, [{ id: "B02LIN", name: "Linear" }]);
     assert.equal(got.ambientPolicy.updatedAt, stored?.updatedAt);
     assert.equal(stored?.setBy, "admin-alice");
     const revs = await srv.built.channelPolicy.history("C1");
-    assert.deepEqual(Object.keys(revs[0]?.bots ?? {}).sort(), ["GitHub", "Linear", "__proto__"]);
+    assert.deepEqual(Object.keys(revs[0]?.bots ?? {}).sort(), ["B01GH", "U03BOT"]);
 
     const stale = await fetch(`${srv.base}/v1/admin/scopes/channel:C1/ambient-policy`, {
       method: "PUT",
@@ -664,6 +695,67 @@ test("webui-models is an org-wide string-list read back via admin GET and surfac
     assert.equal(clear.status, 200);
     const afterClear = await fetch(`${srv.base}/v1/admin/scopes/org:default-org`, { headers: ADMIN });
     assert.equal(((await afterClear.json()) as { webuiModels: string[] | null }).webuiModels, null);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("GET /v1/admin/slack-emoji surfaces 404 without a token, and serves the plugin-published catalog once one exists", async () => {
+  const srv = start();
+  try {
+    let r = await fetch(`${srv.base}/v1/admin/slack-emoji`, { headers: ADMIN });
+    assert.equal(r.status, 404);
+    assert.equal(((await r.json()) as { error?: string }).error, "not_configured");
+
+    await srv.built.slackCore.publishEmojiCatalog({
+      galaxy_brain: "https://emoji.slack-edge.com/T0/galaxy_brain/abc.png",
+    });
+    r = await fetch(`${srv.base}/v1/admin/slack-emoji`, { headers: ADMIN });
+    assert.equal(r.status, 200);
+    const body = (await r.json()) as { emoji: Record<string, string>; standard: unknown[] };
+    assert.equal(body.emoji.galaxy_brain, "https://emoji.slack-edge.com/T0/galaxy_brain/abc.png");
+    assert.ok(body.standard.length > 1000);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("org purpose runtimes round-trip, validate, and clear independently", async () => {
+  const srv = start();
+  const scopeUrl = `${srv.base}/v1/admin/scopes/org:default-org`;
+  const get = async () =>
+    (await (await fetch(`${scopeUrl}?view=models`, { headers: ADMIN })).json()) as Record<string, unknown>;
+  const put = (resource: string, body: unknown, scope = "org:default-org", headers = ADMIN) =>
+    fetch(`${srv.base}/v1/admin/scopes/${scope}/${resource}`, { method: "PUT", headers, body: JSON.stringify(body) });
+  try {
+    assert.equal((await get()).cronRuntime, null);
+    assert.equal((await get()).subagentRuntime, null);
+    for (const purpose of ["cron", "subagent", "fallback"] as const) {
+      const resource = `${purpose}-runtime`;
+      const choice = { modelId: "claude-opus-5", effortLevel: "low", fastMode: false };
+      assert.equal(
+        (await put(resource, choice, "org:default-org", { ...ADMIN, "x-admin-actor": "nobody@default-org" })).status,
+        403,
+      );
+      assert.equal((await put(resource, choice, personalScope("alice"))).status, 400);
+      for (const bad of [
+        { ...choice, modelId: "invalid" },
+        { ...choice, effortLevel: "invalid" },
+        { ...choice, fastMode: "yes" },
+        { ...choice, modelId: "claude-fable-5", fastMode: true },
+      ])
+        assert.equal((await put(resource, bad)).status, 400);
+      assert.equal((await put(resource, choice)).status, 200);
+      assert.deepEqual((await get())[`${purpose}Runtime`], choice);
+      assert.equal((await put(resource, { modelId: choice.modelId })).status, 200);
+      assert.deepEqual((await get())[`${purpose}Runtime`], { modelId: choice.modelId });
+      assert.equal((await put(resource, { inherit: true })).status, 200);
+      assert.equal((await get())[`${purpose}Runtime`], null);
+      assert.equal((await put(resource, choice)).status, 200);
+      assert.equal((await put(resource, null)).status, 200);
+      assert.equal((await get())[`${purpose}Runtime`], null);
+    }
+    assert.equal((await get()).runtime, null);
   } finally {
     await srv.close();
   }

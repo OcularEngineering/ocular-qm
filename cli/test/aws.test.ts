@@ -1,20 +1,29 @@
 import test from "node:test";
+import https from "node:https";
+import { EventEmitter } from "node:events";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash, createHmac } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
   assertAwsDeploymentStorage,
+  assertAwsServiceDiscovery,
   assertAwsPublicListener,
+  assertAwsPublicRouting,
   assertGithubDeployTrust,
   awsCheckLive,
+  awsCoreRequest,
+  awsBackgroundWorkBootState,
+  awsDeploymentLayerTransport,
   awsDown,
   awsLogs,
-  awsPinSandbox,
+  awsMigrateCandidate,
   awsRollback,
   awsSecretsPush,
+  awsSetBackgroundWork,
+  taskDefinitionForBackgroundWork,
   awsStatus,
   awsUp,
   githubTrustSubject,
@@ -22,20 +31,24 @@ import {
   isPinnedWorkloadImage,
   probeAwsSecretStore,
   renderTaskDefinition,
+  secretArns,
   serviceEnvironment,
   taskDefinitionChanges,
   taskDefinitionDiff,
+  awsTargetGroupName,
 } from "../src/backends/aws.ts";
 import type { QmConfig } from "../src/config.ts";
+import { runnableServices } from "../src/services.ts";
 import { computedSecrets } from "../src/secrets.ts";
 import { awsObjectStoreBucket } from "../src/terraform.ts";
 import { withAwsLease } from "../src/aws-lease.ts";
 import { manifestRef } from "../src/manifest.ts";
+import { hostingProvider } from "../src/backends/registry.ts";
+import { awsCoreHostnames } from "../src/aws-routing.ts";
 
 process.env.QM_AWS_ROLLOUT_POLL_MS = "5";
 process.env.QM_AWS_LIVE_PROBE_POLL_MS = "5";
 process.env.QM_AWS_LIVE_PROBE_DEADLINE_MS = "20";
-process.env.QM_AWS_DB_SNAPSHOT_POLL_MS = "5";
 
 const EMPTY_LAYER_BODY = JSON.stringify({ contract: 1, tools: [], skills: [] });
 const EMPTY_LAYER = {
@@ -44,40 +57,150 @@ const EMPTY_LAYER = {
 };
 const TEST_SECRET_VALUE = "test-secret-value".repeat(3);
 
+const targetGroupArn = (name: string, revision = 1): string =>
+  `arn:aws:elasticloadbalancing:us-west-2:123456789012:targetgroup/${name}/${revision}`;
+const frontDoorAlternate = "front-door-alternate";
+const productionRuleArn = (route: string): string =>
+  `arn:aws:elasticloadbalancing:us-west-2:123456789012:listener-rule/app/test/1/2/${route}`;
+
+interface FrontDoor {
+  blueGreen?: boolean;
+  frontDoorTargetGroup?: string;
+  apiHosts?: string[];
+  apiTargetGroup?: string;
+}
+
+const coreApiAlternate = "core-api-alternate";
+
+function frontDoorAttachments(door: FrontDoor): Array<Record<string, unknown>> {
+  const attachment = (route: string, name: string, alternate: string, containerPort: number) => ({
+    targetGroupArn: targetGroupArn(name),
+    containerName: "core",
+    containerPort,
+    ...(door.blueGreen
+      ? {
+          advancedConfiguration: {
+            alternateTargetGroupArn: targetGroupArn(alternate, 2),
+            productionListenerRule: productionRuleArn(route),
+          },
+        }
+      : {}),
+  });
+  return [
+    attachment(
+      "core-public",
+      door.frontDoorTargetGroup ?? awsTargetGroupName(config, "core-public"),
+      frontDoorAlternate,
+      8000,
+    ),
+    ...(door.apiHosts?.length ? [attachment("core", door.apiTargetGroup ?? "core-api", coreApiAlternate, 8080)] : []),
+  ];
+}
+
+function coreApiRoute(door: FrontDoor): {
+  groups: Array<{ TargetGroupArn: string; TargetGroupName: string }>;
+  rules: Array<Record<string, unknown>>;
+} {
+  if (!door.apiHosts?.length) return { groups: [], rules: [] };
+  const name = door.apiTargetGroup ?? "core-api";
+  const primary = targetGroupArn(name);
+  const alternate = targetGroupArn(coreApiAlternate, 2);
+  return {
+    groups: [
+      { TargetGroupArn: primary, TargetGroupName: name },
+      ...(door.blueGreen ? [{ TargetGroupArn: alternate, TargetGroupName: coreApiAlternate }] : []),
+    ],
+    rules: [
+      {
+        RuleArn: productionRuleArn("core"),
+        Priority: "1000",
+        IsDefault: false,
+        Actions: [
+          door.blueGreen
+            ? {
+                Type: "forward",
+                ForwardConfig: {
+                  TargetGroups: [
+                    { TargetGroupArn: primary, Weight: 1 },
+                    { TargetGroupArn: alternate, Weight: 0 },
+                  ],
+                },
+              }
+            : { Type: "forward", TargetGroupArn: primary },
+        ],
+        Conditions: [{ Field: "host-header", HostHeaderConfig: { Values: door.apiHosts } }],
+      },
+    ],
+  };
+}
+
 function fakeAws(
   dir: string,
   script: string,
-  frontService: "core" | "portal" = "portal",
-  ingress: { coreHosts?: string[]; targetGroups?: Partial<Record<"core" | "portal", string>> } = {},
+  ingress: FrontDoor & {
+    sharedHost?: string;
+    sharedAppsHost?: string;
+    siblingHost?: string;
+    siblingAppsHost?: string;
+    siblingOwnTarget?: boolean;
+    statefulTargetHealth?: boolean;
+  } = {},
 ): { log: string; restore: () => void } {
   const bin = join(dir, "aws-fake");
   const log = join(dir, "aws.log");
-  const tgName = (name: "core" | "portal"): string =>
-    ingress.targetGroups?.[name] ??
-    `acme-qm-${name.replaceAll("-", "").slice(0, 4)}-${createHash("sha1").update(`acme-qm:${name}`).digest("hex").slice(0, 6)}`;
-  const tgArn = (name: "core" | "portal"): string =>
-    `arn:aws:elasticloadbalancing:us-west-2:123456789012:targetgroup/${tgName(name)}/1`;
-  const targetName = tgName(frontService);
-  const targetArn = tgArn(frontService);
-  const coreHosts = frontService === "portal" ? (ingress.coreHosts ?? []) : [];
+  const frontDoorName = ingress.frontDoorTargetGroup ?? awsTargetGroupName(config, "core-public");
+  const targetArn = targetGroupArn(frontDoorName);
+  const alternateArn = targetGroupArn(frontDoorAlternate, 2);
   const groups = [
-    { TargetGroupArn: targetArn, TargetGroupName: targetName },
-    ...(coreHosts.length ? [{ TargetGroupArn: tgArn("core"), TargetGroupName: tgName("core") }] : []),
+    { TargetGroupArn: targetArn, TargetGroupName: frontDoorName },
+    ...(ingress.blueGreen ? [{ TargetGroupArn: alternateArn, TargetGroupName: frontDoorAlternate }] : []),
+    ...coreApiRoute(ingress).groups,
   ];
-  const baseRules =
-    frontService === "portal"
-      ? coreHosts.map((host) => ({
+  const baseRules: Array<Record<string, unknown>> = ingress.blueGreen
+    ? [
+        {
+          RuleArn: productionRuleArn("core-public"),
+          Priority: "50000",
           IsDefault: false,
-          Actions: [{ Type: "forward", TargetGroupArn: tgArn("core") }],
-          Conditions: [{ Field: "host-header", HostHeaderConfig: { Values: [host] } }],
-        }))
-      : [
-          {
-            IsDefault: false,
-            Actions: [{ Type: "forward", TargetGroupArn: targetArn }],
-            Conditions: [{ Field: "path-pattern", PathPatternConfig: { Values: ["/v1/*"] } }],
+          Actions: [
+            {
+              Type: "forward",
+              ForwardConfig: {
+                TargetGroups: [
+                  { TargetGroupArn: targetArn, Weight: 1 },
+                  { TargetGroupArn: alternateArn, Weight: 0 },
+                ],
+              },
+            },
+          ],
+          Conditions: [{ Field: "path-pattern", PathPatternConfig: { Values: ["/*"] } }],
+        },
+      ]
+    : [];
+  baseRules.unshift(...coreApiRoute(ingress).rules);
+  if (ingress.sharedHost) {
+    (baseRules.at(-1)!.Conditions as unknown[]).push({
+      Field: "host-header",
+      HostHeaderConfig: { Values: [ingress.sharedHost, ...(ingress.sharedAppsHost ? [ingress.sharedAppsHost] : [])] },
+    });
+    groups.push({ TargetGroupArn: "other-target", TargetGroupName: "other-target" });
+    baseRules.push({
+      RuleArn: "other-rule",
+      IsDefault: false,
+      Actions: [{ Type: "forward", TargetGroupArn: ingress.siblingOwnTarget ? targetArn : "other-target" }],
+      Conditions: [
+        {
+          Field: "host-header",
+          HostHeaderConfig: {
+            Values: [
+              ingress.siblingHost ?? "other.example",
+              ...(ingress.siblingAppsHost ? [ingress.siblingAppsHost] : []),
+            ],
           },
-        ];
+        },
+      ],
+    });
+  }
   writeFileSync(log, "");
   writeFileSync(
     bin,
@@ -93,10 +216,11 @@ else if (a.includes("lambda-microvms get-microvm-image")) {
   console.log(JSON.stringify({ imageArn }));
 }
 else if (a.includes("lambda-microvms list-microvm-image-versions")) console.log(JSON.stringify({ items: [{ imageVersion: process.env.AWS_FAKE_IMAGE_VERSION || "1", state: process.env.AWS_FAKE_IMAGE_STATE || "SUCCESSFUL", status: process.env.AWS_FAKE_IMAGE_STATUS || "ACTIVE" }] }));
+else if (a.includes("cloudfront list-distributions")) console.log(process.env.AWS_FAKE_CLOUDFRONT || "{}");
 else if (a.includes("elbv2 describe-load-balancers")) console.log(JSON.stringify({ LoadBalancers: [{ LoadBalancerArn: "arn:aws:elasticloadbalancing:us-west-2:123456789012:loadbalancer/app/test/1", DNSName: process.env.AWS_FAKE_ALB_DNS || "agent.acme.example", State: { Code: "active" } }] }));
 else if (a.includes("elbv2 describe-listeners")) {
   const protocol = process.env.AWS_FAKE_LISTENER_PROTOCOL || "HTTPS";
-  const defaults = process.env.AWS_FAKE_DEFAULT_FORWARD === "1" ? [{ Type: "forward", TargetGroupArn: ${JSON.stringify(targetArn)} }] : ${frontService === "portal" ? JSON.stringify([{ Type: "forward", TargetGroupArn: targetArn }]) : JSON.stringify([{ Type: "fixed-response", FixedResponseConfig: { StatusCode: "404" } }])};
+  const defaults = process.env.AWS_FAKE_DEFAULT_FORWARD === "1" ? [{ Type: "forward", TargetGroupArn: ${JSON.stringify(targetArn)} }] : process.env.AWS_FAKE_DEFAULT_404 === "1" || ${JSON.stringify(Boolean(ingress.blueGreen))} ? [{ Type: "fixed-response", FixedResponseConfig: { StatusCode: "404" } }] : [{ Type: "forward", TargetGroupArn: ${JSON.stringify(targetArn)} }];
   const listeners = [{ ListenerArn: "arn:aws:elasticloadbalancing:us-west-2:123456789012:listener/app/test/1/2", Protocol: protocol, Port: protocol === "HTTPS" ? 443 : 80, Certificates: protocol === "HTTPS" ? [{ CertificateArn: "arn:aws:acm:us-west-2:123456789012:certificate/test" }] : [], DefaultActions: defaults }];
   if (process.env.AWS_FAKE_EXTRA_HTTP_LISTENER === "redirect") listeners.push({ ListenerArn: "arn:aws:elasticloadbalancing:us-west-2:123456789012:listener/app/test/1/3", Protocol: "HTTP", Port: 80, Certificates: [], DefaultActions: [{ Type: "redirect", RedirectConfig: { Protocol: "HTTPS", Port: "443", StatusCode: "HTTP_301" } }] });
   if (process.env.AWS_FAKE_EXTRA_HTTP_LISTENER === "forward") listeners.push({ ListenerArn: "arn:aws:elasticloadbalancing:us-west-2:123456789012:listener/app/test/1/3", Protocol: "HTTP", Port: 80, Certificates: [], DefaultActions: [{ Type: "forward", TargetGroupArn: ${JSON.stringify(targetArn)} }] });
@@ -104,15 +228,15 @@ else if (a.includes("elbv2 describe-listeners")) {
 }
 else if (a.includes("elbv2 describe-target-groups")) console.log(JSON.stringify({ TargetGroups: ${JSON.stringify(groups)} }));
 else if (a.includes("elbv2 describe-rules")) {
-  const rules = process.env.AWS_FAKE_NO_CORE_RULE === "1" ? [] : ${JSON.stringify(baseRules)};
-  if (process.env.AWS_FAKE_WRONG_RULE_TARGET === "1") for (const rule of rules) rule.Actions[0].TargetGroupArn = ${JSON.stringify(targetArn)};
-  if (rules[0] && process.env.AWS_FAKE_WRONG_RULE_HOST === "1" && rules[0].Conditions[0].HostHeaderConfig) rules[0].Conditions[0].HostHeaderConfig.Values = ["other.example"];
-  if (rules[0] && process.env.AWS_FAKE_EXTRA_ACTION === "1") rules[0].Actions.push({ Type: "authenticate-oidc" });
-  if (rules[0] && process.env.AWS_FAKE_EXTRA_CONDITION === "1") rules[0].Conditions.push({ Field: "host-header", HostHeaderConfig: { Values: ["other.example"] } });
-  if (process.env.AWS_FAKE_EXTRA_RULE === "1") rules.push({ IsDefault: false, Actions: [{ Type: "fixed-response", FixedResponseConfig: { StatusCode: "503" } }], Conditions: [{ Field: "path-pattern", PathPatternConfig: { Values: ["/v1/*"] } }] });
+  const rules = ${JSON.stringify(baseRules)};
+  if (process.env.AWS_FAKE_CORE_HOST_RULE) rules.unshift({ IsDefault: false, Priority: "10", Actions: [{ Type: "forward", TargetGroupArn: process.env.AWS_FAKE_CORE_HOST_RULE }], Conditions: [{ Field: "host-header", HostHeaderConfig: { Values: ["api.agent.acme.example"] } }] });
+  if (process.env.AWS_FAKE_FRONT_DOOR_HOST === "1") rules[rules.length - 1].Conditions = [{ Field: "host-header", HostHeaderConfig: { Values: ["api.agent.acme.example"] } }];
+  if (process.env.AWS_FAKE_EXTRA_RULE === "1") rules.push({ IsDefault: false, Actions: [{ Type: "fixed-response", FixedResponseConfig: { StatusCode: "503" } }], Conditions: [{ Field: "path-pattern", PathPatternConfig: { Values: ["/status/*"] } }] });
   console.log(JSON.stringify({ Rules: rules }));
 }
-else if (a.includes("elbv2 describe-target-health")) console.log(JSON.stringify({ TargetHealthDescriptions: [{ TargetHealth: { State: process.env.AWS_FAKE_UNHEALTHY_TARGET === "1" ? "unhealthy" : "healthy" } }] }));
+else if (a.includes("elbv2 describe-tags")) console.log(JSON.stringify({ TagDescriptions: [] }));
+else if (a.includes("elbv2 describe-target-health") && !${JSON.stringify(ingress.statefulTargetHealth ?? false)}) console.log(JSON.stringify({ TargetHealthDescriptions: [{ TargetHealth: { State: process.env.AWS_FAKE_UNHEALTHY_TARGET === "1" ? "unhealthy" : "healthy" } }] }));
+else if (a.includes("secretsmanager describe-secret")) console.log(JSON.stringify({ ARN: "arn:aws:secretsmanager:us-west-2:123456789012:secret:test-AbCdEf", DeletedDate: process.env.AWS_FAKE_SECRET_DELETED || undefined, VersionIdsToStages: { current: ["AWSCURRENT"] } }));
 else {
 ${script}
 }
@@ -121,6 +245,31 @@ ${script}
   chmodSync(bin, 0o755);
   const prior = process.env.AWS_BIN;
   const priorFetch = globalThis.fetch;
+  const priorRequest = https.request;
+  https.request = ((url: URL, options: https.RequestOptions, callback: (response: unknown) => void) => {
+    const request = new EventEmitter() as EventEmitter & { end(body?: string): void };
+    request.end = (body) => {
+      void globalThis
+        .fetch(url, {
+          method: options.method,
+          headers: options.headers as Record<string, string>,
+          body,
+          signal: options.signal,
+        })
+        .then(async (result) => {
+          const response = Object.assign(new EventEmitter(), { statusCode: result.status });
+          callback(response);
+          try {
+            response.emit("data", Buffer.from(await result.text()));
+            response.emit("end");
+          } catch (error) {
+            response.emit("error", error);
+          }
+        })
+        .catch((error) => request.emit("error", error));
+    };
+    return request;
+  }) as typeof https.request;
   process.env.AWS_BIN = bin;
   globalThis.fetch = async () => new Response("", { status: Number(process.env.AWS_FAKE_HTTP_STATUS ?? 404) });
   return {
@@ -129,6 +278,7 @@ ${script}
       if (prior === undefined) delete process.env.AWS_BIN;
       else process.env.AWS_BIN = prior;
       globalThis.fetch = priorFetch;
+      https.request = priorRequest;
     },
   };
 }
@@ -140,6 +290,7 @@ function statefulAws(
   opts: {
     failDescribe?: boolean;
     failDescribeOnceAfterUpdate?: boolean;
+    failNativeStatusOnceAfterUpdate?: boolean;
     ignoreUpdate?: boolean;
     failFirstUpdateAfterMutation?: boolean;
     failForcedDeploymentResponse?: boolean;
@@ -147,16 +298,24 @@ function statefulAws(
     failTransactionPuts?: number;
     failPromotion?: boolean;
     promotionAlreadyCurrent?: boolean;
-    drainRollout?: boolean;
+    drainPolls?: number;
+    rollingTasks?: {
+      retiringPolls: number;
+      retiring?: number;
+      targetHealthPolls?: number;
+      health?: string[];
+      failInventory?: boolean;
+    };
+    inactiveDeploymentRunning?: number;
     primaryFailedTasks?: boolean;
     rolloutFailed?: boolean;
     transientFailedTaskPolls?: number;
     alternateStaleReadPolls?: number;
+    blueGreenBakePolls?: number;
+    migrationExitCode?: number;
     foreignServiceTags?: boolean;
-    snapshotStatus?: string;
-    snapshotCreatingPolls?: number;
-    failSnapshotDescribes?: number;
-    failSnapshotDelete?: boolean;
+    progressFile?: string;
+    sabotageProgress?: boolean;
   } = {},
 ): {
   log: string;
@@ -164,28 +323,10 @@ function statefulAws(
   restore: () => void;
 } {
   const state = join(dir, "aws-state.json");
-  const frontService = configured.aws!.services.portal ? "portal" : "core";
-  const coreHosts: string[] = [];
-  if (frontService === "portal") {
-    const api = configured.apiUrl;
-    if (api && URL.canParse(api)) {
-      const host = new URL(api).hostname.toLowerCase().replace(/\.$/, "");
-      if (host !== new URL(configured.publicUrl).hostname.toLowerCase()) coreHosts.push(host);
-    }
-    const apps = configured.env.core?.AWS_DEPLOY_APPS_DOMAIN;
-    if (apps) coreHosts.push(`*.${apps.toLowerCase().replace(/\.$/, "")}`);
-  }
-  const targetGroups = Object.fromEntries(
-    (["core", "portal"] as const).flatMap((name) => {
-      const pinned = configured.aws!.services[name]?.targetGroup;
-      return pinned ? [[name, pinned]] : [];
-    }),
-  );
-  const tgName = (name: "core" | "portal"): string =>
-    targetGroups[name] ??
-    `acme-qm-${name.replaceAll("-", "").slice(0, 4)}-${createHash("sha1").update(`acme-qm:${name}`).digest("hex").slice(0, 6)}`;
-  const frontTargetArn = `arn:aws:elasticloadbalancing:us-west-2:123456789012:targetgroup/${tgName(frontService)}/1`;
-  const coreTargetArn = `arn:aws:elasticloadbalancing:us-west-2:123456789012:targetgroup/${tgName("core")}/1`;
+  const door: FrontDoor = {
+    blueGreen: Boolean(opts.blueGreenBakePolls),
+    apiHosts: configured.aws?.sharedAlb ? [] : awsCoreHostnames(configured),
+  };
   const services = Object.fromEntries(
     Object.entries(configured.aws!.services).map(([name, spec]) => [
       spec.ecsService,
@@ -204,7 +345,6 @@ function statefulAws(
       definitions: {},
       dynamo: initialDynamo,
       objects: { [EMPTY_LAYER.key]: EMPTY_LAYER_BODY },
-      rdsSnapshots: [],
       revision: 1,
     }),
   );
@@ -212,12 +352,15 @@ function statefulAws(
     dir,
     `
 const args = process.argv.slice(2);
+const progressFile = ${JSON.stringify(opts.progressFile)};
+if (progressFile) fs.appendFileSync(progressFile + ".samples", JSON.stringify({ args, published: fs.existsSync(progressFile) }) + "\\n");
+if (progressFile && ${JSON.stringify(opts.sabotageProgress ?? false)} && a.includes("ecs update-service")) fs.mkdirSync(progressFile, { recursive: true });
 const statePath = ${JSON.stringify(state)};
 const s = JSON.parse(fs.readFileSync(statePath, "utf8"));
 const save = () => fs.writeFileSync(statePath, JSON.stringify(s));
 const after = (flag) => args[args.indexOf(flag) + 1];
-if (a.includes("secretsmanager get-secret-value") && !a.includes("--query")) console.log(JSON.stringify({ ARN: "arn:aws:secretsmanager:us-west-2:123456789012:secret:test-AbCdEf", SecretString: a.includes("PUBLIC_API_URL") ? (process.env.AWS_FAKE_PUBLIC_API_URL || ${JSON.stringify(configured.apiUrl ?? configured.publicUrl)}) : (a.includes("CORE_SIGNING_SECRET") && process.env.AWS_FAKE_SECRET_VALUE || ${JSON.stringify(TEST_SECRET_VALUE)}) }));
-else if (a.includes("secretsmanager get-secret-value") && a.includes("--query SecretString")) console.log(a.includes("PUBLIC_API_URL") ? (process.env.AWS_FAKE_PUBLIC_API_URL || ${JSON.stringify(configured.apiUrl ?? configured.publicUrl)}) : (a.includes("CORE_SIGNING_SECRET") && process.env.AWS_FAKE_SECRET_VALUE || ${JSON.stringify(TEST_SECRET_VALUE)}));
+if (a.includes("secretsmanager get-secret-value") && !a.includes("--query")) console.log(JSON.stringify({ ARN: "arn:aws:secretsmanager:us-west-2:123456789012:secret:test-AbCdEf", SecretString: a.includes("PUBLIC_API_URL") ? (process.env.AWS_FAKE_PUBLIC_API_URL || ${JSON.stringify(configured.apiUrl ?? configured.publicUrl)}) : (a.includes("DEPLOYMENT_CONTROL_SECRET") ? "separate-control-secret-value-0000000000" : (a.includes("CORE_SIGNING_SECRET") && process.env.AWS_FAKE_SECRET_VALUE || ${JSON.stringify(TEST_SECRET_VALUE)})) }));
+else if (a.includes("secretsmanager get-secret-value") && a.includes("--query SecretString")) console.log(a.includes("PUBLIC_API_URL") ? (process.env.AWS_FAKE_PUBLIC_API_URL || ${JSON.stringify(configured.apiUrl ?? configured.publicUrl)}) : (a.includes("DEPLOYMENT_CONTROL_SECRET") ? "separate-control-secret-value-0000000000" : (a.includes("CORE_SIGNING_SECRET") && process.env.AWS_FAKE_SECRET_VALUE || ${JSON.stringify(TEST_SECRET_VALUE)})));
 else if (a.includes("secretsmanager get-secret-value") && a.includes("--query ARN")) console.log("arn:aws:secretsmanager:us-west-2:123456789012:secret:test-AbCdEf");
 else if (a.includes("ecr get-login-password")) console.log("pw");
 else if (a.includes("ecr batch-get-image")) console.log(JSON.stringify({ images: [{ imageManifest: "{}", imageManifestMediaType: "application/vnd.oci.image.index.v1+json" }] }));
@@ -236,6 +379,11 @@ else if (a.includes("ecs describe-services")) {
   const start = args.indexOf("--services") + 1;
   const end = Math.min(...[args.indexOf("--output", start), args.indexOf("--region", start)].filter((index) => index >= 0));
   const names = args.slice(start, end);
+  const blocked = s.blockDisabledDrain && names.some((name) => s.definitions[s.services[name]?.taskDefinition]?.containerDefinitions?.some((container) => container.name === "core" && container.environment?.some((entry) => entry.name === "BACKGROUND_WORK_ENABLED" && entry.value === "0")));
+  const draining = (s.drainPolls || 0) > 0 || blocked || (${JSON.stringify(Boolean(opts.rollingTasks))} && s.updated);
+  if (s.drainPolls > 0) { s.drainPolls--; save(); }
+  const retiringRunning = ${JSON.stringify(Boolean(opts.rollingTasks))} && s.updated ? (s.retiringPolls > 0 && (${JSON.stringify(opts.rollingTasks?.retiring ?? 2)} > 1) ? 1 : 0) : 1;
+  if (${JSON.stringify(Boolean(opts.rollingTasks))} && s.updated && s.retiringPolls > 0) { s.retiringPolls--; save(); }
   const transientFailedTaskPolls = ${JSON.stringify(opts.transientFailedTaskPolls ?? 0)};
   let transientlyFailing = false;
   if (transientFailedTaskPolls && s.updated) {
@@ -250,28 +398,98 @@ else if (a.includes("ecs describe-services")) {
     save();
     if (s.stalePolls <= alternateStaleReadPolls) staleName = names[s.stalePolls % names.length];
   }
+  const blueGreenBakePolls = ${JSON.stringify(opts.blueGreenBakePolls ?? 0)};
+  let blueGreenBaking = false;
+  if (blueGreenBakePolls && s.updated) {
+    s.blueGreenPolls = (s.blueGreenPolls || 0) + 1;
+    save();
+    blueGreenBaking = s.blueGreenPolls <= blueGreenBakePolls;
+  }
   console.log(JSON.stringify({ services: names.flatMap((name) => {
     const service = s.services[name];
     if (!service) return [];
     if (name === staleName && service.previousTaskDefinition) {
-      return [{ serviceName: name, status: "ACTIVE", desiredCount: service.desiredCount, runningCount: service.desiredCount, taskDefinition: service.previousTaskDefinition, deployments: [{ id: service.deploymentId, status: "PRIMARY", taskDefinition: service.previousTaskDefinition, rolloutState: "COMPLETED", runningCount: service.desiredCount, failedTasks: 0 }], tags: [{ key: "Deployment", value: ${JSON.stringify(opts.foreignServiceTags ? "other" : configured.orgId)} }, { key: "ManagedBy", value: "terraform" }] }];
+      return [{ serviceName: name, status: "ACTIVE", desiredCount: service.desiredCount, runningCount: service.desiredCount, taskDefinition: service.previousTaskDefinition, deployments: [{ id: service.deploymentId, status: "PRIMARY", taskDefinition: service.previousTaskDefinition, rolloutState: "COMPLETED", runningCount: service.desiredCount, failedTasks: 0 }], tags: [{ key: "Deployment", value: ${JSON.stringify(opts.foreignServiceTags ? "other" : configured.orgId)} }, { key: "ManagedBy", value: "terraform" }], ...(s.serviceOverrides?.[name] || {}) }];
     }
-    const deployments = ${JSON.stringify(opts.drainRollout ?? false)}
+    const deployments = draining
       ? [
           { id: service.deploymentId, status: "PRIMARY", taskDefinition: service.taskDefinition, rolloutState: "IN_PROGRESS", runningCount: service.desiredCount, failedTasks: 1 },
-          { id: "old-protected", status: "ACTIVE", taskDefinition: service.taskDefinition, rolloutState: "COMPLETED", runningCount: 1, failedTasks: 0 },
+          { id: "old", status: "ACTIVE", taskDefinition: service.taskDefinition, rolloutState: "COMPLETED", runningCount: retiringRunning, failedTasks: 0 },
         ]
       : ${JSON.stringify(opts.rolloutFailed ?? false)}
         ? [{ id: service.deploymentId, status: "PRIMARY", taskDefinition: service.taskDefinition, rolloutState: "FAILED", runningCount: 0, failedTasks: 1 }]
       : ${JSON.stringify(opts.primaryFailedTasks ?? false)} || transientlyFailing
         ? [{ id: service.deploymentId, status: "PRIMARY", taskDefinition: service.taskDefinition, rolloutState: "IN_PROGRESS", runningCount: 0, failedTasks: 1 }]
+        : blueGreenBakePolls
+          ? [{ id: service.deploymentId, status: "PRIMARY", taskDefinition: service.taskDefinition, rolloutState: "COMPLETED", runningCount: service.desiredCount, failedTasks: 0 }]
         : [{ id: service.deploymentId, status: "PRIMARY", taskDefinition: service.taskDefinition, rolloutState: "COMPLETED", runningCount: service.desiredCount, failedTasks: transientFailedTaskPolls && s.updated ? 1 : 0 }];
-    return [{ serviceName: name, status: "ACTIVE", desiredCount: service.desiredCount, runningCount: ${JSON.stringify(opts.drainRollout ?? false)} ? service.desiredCount + 1 : service.desiredCount, taskDefinition: service.taskDefinition, networkConfiguration: { awsvpcConfiguration: { subnets: ["subnet-test"], securityGroups: ["sg-test"], assignPublicIp: "DISABLED" } }, deployments, loadBalancers: service.workload === ${JSON.stringify(frontService)} ? [{ targetGroupArn: ${JSON.stringify(frontTargetArn)} }] : (service.workload === "core" && ${JSON.stringify(coreHosts.length > 0)} ? [{ targetGroupArn: ${JSON.stringify(coreTargetArn)} }] : []), tags: [{ key: "Deployment", value: ${JSON.stringify(opts.foreignServiceTags ? "other" : configured.orgId)} }, { key: "ManagedBy", value: "terraform" }] }];
+    return [{ serviceName: name, status: "ACTIVE", launchType: "FARGATE", platformVersion: "1.4.0", networkConfiguration: { awsvpcConfiguration: { subnets: ["subnet-a", "subnet-b"], securityGroups: ["sg-core"], assignPublicIp: "ENABLED" } }, desiredCount: service.desiredCount, runningCount: draining ? service.desiredCount + 1 : service.desiredCount, taskDefinition: service.taskDefinition, deploymentConfiguration: { strategy: blueGreenBakePolls ? "BLUE_GREEN" : "ROLLING" }, deployments: [...deployments, ...(${JSON.stringify(opts.inactiveDeploymentRunning === undefined ? [] : [{ id: "inactive", status: "INACTIVE", rolloutState: "COMPLETED", runningCount: opts.inactiveDeploymentRunning, failedTasks: 0 }])}).map(deployment => ({ taskDefinition: service.taskDefinition, ...deployment }))].map(deployment => ({ pendingCount: 0, ...deployment })), pendingCount: 0, loadBalancers: service.workload === "core" ? ${JSON.stringify(frontDoorAttachments(door))} : [], tags: [{ key: "Deployment", value: ${JSON.stringify(opts.foreignServiceTags ? "other" : configured.orgId)} }, { key: "ManagedBy", value: "terraform" }], ...(s.serviceOverrides?.[name] || {}) }];
   }), failures: names.filter((name) => !s.services[name]).map((name) => ({ arn: name, reason: "MISSING" })) }));
 }
+else if (a.includes("ecs list-service-deployments") && ${JSON.stringify(opts.failNativeStatusOnceAfterUpdate ?? false)} && s.updated && !s.nativeStatusFailedOnce) {
+  s.nativeStatusFailedOnce = true;
+  save();
+  console.error("TransientNativeStatusFailure");
+  process.exit(1);
+}
+else if (a.includes("ecs list-service-deployments")) {
+  const name = after("--service");
+  const service = s.services[name];
+  const revision = "service-revision-for-" + String(service?.deploymentId || "").replace(/^ecs-svc\\//, "");
+  const status = s.nativeStatus || ((s.blueGreenPolls || 0) === 1 ? "PENDING" : (s.blueGreenPolls || 0) <= ${JSON.stringify(opts.blueGreenBakePolls ?? 0)} ? "IN_PROGRESS" : "SUCCESSFUL");
+  const prior = service?.previousTaskDefinition ? [{ targetServiceRevisionArn: "arn:aws:ecs:us-west-2:123456789012:service-revision/acme-qm/" + name + "/previous", status: "SUCCESSFUL", createdAt: 1700000000000 }] : [];
+  const current = service && (s.blueGreenPolls || 0) !== 1 ? [{ targetServiceRevisionArn: "arn:aws:ecs:us-west-2:123456789012:service-revision/acme-qm/" + name + "/" + revision, status, createdAt: 1700000000000 + s.revision }] : [];
+  console.log(JSON.stringify({ serviceDeployments: [...prior, ...current] }));
+}
+else if (a.includes("ecs describe-service-revisions")) {
+  const start = args.indexOf("--service-revision-arns") + 1;
+  const end = Math.min(...[args.indexOf("--output", start), args.indexOf("--region", start)].filter((index) => index >= 0));
+  const arns = args.slice(start, end);
+  console.log(JSON.stringify({ serviceRevisions: arns.flatMap((arn) => {
+    const name = arn.split("/").at(-2);
+    const service = name ? s.services[name] : undefined;
+    return service ? [{ serviceRevisionArn: arn, taskDefinition: arn.endsWith("/previous") ? service.previousTaskDefinition : service.taskDefinition }] : [];
+  }) }));
+}
+else if (${JSON.stringify(Boolean(opts.rollingTasks))} && s.updated && a.includes("ecs list-tasks")) {
+  const rolling = ${JSON.stringify(opts.rollingTasks ?? {})};
+  if (rolling.failInventory) { console.error("ListTasksFailure"); process.exit(1); }
+  const name = after("--service-name");
+  const arn = (id) => "arn:aws:ecs:us-west-2:123456789012:task/" + name + "/" + id;
+  console.log(JSON.stringify({ taskArns: after("--desired-status") === "STOPPED" ? Array.from({ length: rolling.retiring ?? 2 }, (_, index) => arn("retiring-" + index)) : Array.from({ length: s.services[name].desiredCount }, (_, index) => arn("current-" + index)) }));
+}
+else if (${JSON.stringify(Boolean(opts.rollingTasks))} && s.updated && a.includes("ecs describe-tasks")) {
+  const rolling = ${JSON.stringify(opts.rollingTasks ?? {})};
+  const requested = args.slice(args.indexOf("--tasks") + 1).filter(arg => arg.startsWith("arn:"));
+  console.log(JSON.stringify({ tasks: requested.map(taskArn => {
+    const service = s.services[taskArn.split("/").at(-2)];
+    const [kind, index] = taskArn.split("/").at(-1).split("-");
+    if (kind === "retiring") return { taskArn, taskDefinitionArn: service.previousTaskDefinition, startedBy: "ecs-svc/retiring", desiredStatus: "STOPPED", healthStatus: "HEALTHY", lastStatus: s.retiringPolls > 0 ? (index === "0" ? "STOPPING" : "RUNNING") : (index === "0" ? "DEPROVISIONING" : "STOPPED") };
+    return { taskArn, taskDefinitionArn: service.taskDefinition, startedBy: service.deploymentId, desiredStatus: "RUNNING", lastStatus: "RUNNING", healthStatus: (rolling.health ?? [])[Number(index)] ?? "HEALTHY", containers: [{ networkInterfaces: [{ privateIpv4Address: "10.0.2." + index }] }] };
+  }), failures: [] }));
+}
+else if (${JSON.stringify(Boolean(opts.rollingTasks))} && a.includes("elbv2 describe-target-health")) {
+  if (!s.updated) console.log(JSON.stringify({ TargetHealthDescriptions: [{ TargetHealth: { State: "healthy" } }] }));
+  else {
+    if (s.targetHealthPolls > 0) { s.targetHealthPolls--; save(); }
+    const service = Object.values(s.services).find(item => item.workload === "core");
+    console.log(JSON.stringify({ TargetHealthDescriptions: Array.from({ length: service.desiredCount }, (_, index) => ({ Target: { Id: "10.0.2." + index, Port: 8080 }, TargetHealth: { State: s.targetHealthPolls > 0 ? "initial" : "healthy" } })) }));
+  }
+}
+else if (a.includes("ecs list-tasks") && s.taskInventory) console.log(JSON.stringify({ taskArns: (s.taskInventory[after("--service-name")] || []).filter(task => task.desiredStatus === after("--desired-status")).map(task => task.taskArn) }));
+else if (a.includes("ecs describe-tasks") && s.taskInventory) {
+  const requested = args.slice(args.indexOf("--tasks") + 1).filter(arg => arg.startsWith("arn:"));
+  console.log(JSON.stringify({tasks: Object.values(s.taskInventory).flat().filter(task => requested.includes(task.taskArn) && task.taskArn !== s.omitTask), failures: s.inventoryFailures || []}));
+}
+else if (a.includes("ecs list-tasks") && s.taskInventory?.[after("--service-name")]) console.log(JSON.stringify({ taskArns: after("--desired-status") === "STOPPED" ? [] : s.taskInventory[after("--service-name")].map(task => task.taskArn) }));
+else if (a.includes("ecs describe-tasks") && Object.values(s.taskInventory || {}).flat().some(task => args.includes(task.taskArn))) console.log(JSON.stringify({ tasks: Object.values(s.taskInventory).flat().filter(task => args.includes(task.taskArn)), failures: [] }));
+else if (a.includes("ecs list-tasks")) console.log(JSON.stringify({ taskArns: process.env.AWS_FAKE_NO_RUNNING_TASK ? [] : [...(process.env.AWS_FAKE_LARGE_ROLLOUT ? Array.from({ length: 100 }, (_, i) => "arn:aws:ecs:us-west-2:123456789012:task/old-core-" + i) : []), "arn:aws:ecs:us-west-2:123456789012:task/live-core"] }));
+else if (a.includes("ecs describe-tasks") && a.includes("task/old-core-")) console.log(JSON.stringify({ tasks: [] }));
+else if (a.includes("ecs describe-tasks") && a.includes("task/live-core")) console.log(JSON.stringify({ tasks: [{ taskArn: "arn:aws:ecs:us-west-2:123456789012:task/live-core", taskDefinitionArn: process.env.AWS_FAKE_STALE_CORE ? "stale-task-definition" : s.services["acme-core"].taskDefinition, lastStatus: "RUNNING", healthStatus: "HEALTHY", containers: [{ name: "core", networkInterfaces: [{ privateIpv4Address: "10.0.1.8" }] }] }] }));
 else if (a.includes("ecs run-task")) console.log(JSON.stringify({ tasks: [{ taskArn: "arn:aws:ecs:us-west-2:123456789012:task/canary" }] }));
-else if (a.includes("ecs wait tasks-stopped")) console.log("");
-else if (a.includes("ecs describe-tasks")) console.log(JSON.stringify({ tasks: [{ stoppedReason: "Essential container exited", containers: [{ name: "core", exitCode: Number(process.env.AWS_FAKE_CANARY_EXIT || "0"), reason: process.env.AWS_FAKE_CANARY_REASON }] }] }));
+else if (a.includes("ecs describe-tasks") && s.missingPolls > 0) { s.missingPolls--; save(); console.log(JSON.stringify({ tasks: [], failures: [{ arn: "arn:aws:ecs:us-west-2:123456789012:task/canary", reason: s.failureReason || "MISSING" }] })); }
+else if (a.includes("ecs describe-tasks") && s.runningPolls > 0) { s.runningPolls--; save(); console.log(JSON.stringify({ tasks: [{ lastStatus: "RUNNING", containers: [{ name: "core" }] }], failures: [] })); }
+else if (a.includes("ecs describe-tasks")) { const exitCode = Number(process.env.AWS_FAKE_CANARY_EXIT || "0") || ${JSON.stringify(opts.migrationExitCode ?? 0)}; console.log(JSON.stringify({ tasks: [{ lastStatus: "DEPROVISIONING", stoppedReason: "Essential container in task exited", containers: [{ name: "core", exitCode, reason: process.env.AWS_FAKE_CANARY_REASON ?? (exitCode && ${JSON.stringify(Boolean(opts.migrationExitCode ?? 0))} ? "migration failed" : undefined) }] }], failures: [] })); }
 else if (a.includes("ecs describe-task-definition")) {
   const id = after("--task-definition");
   console.log(JSON.stringify({ taskDefinition: s.definitions[id] }));
@@ -285,6 +503,7 @@ else if (a.includes("ecs register-task-definition")) {
   save();
   console.log(arn);
 }
+else if (a.includes("ecs deregister-task-definition")) console.log("");
 else if (a.includes("ecs update-service")) {
   const name = after("--service");
   const service = s.services[name];
@@ -293,8 +512,14 @@ else if (a.includes("ecs update-service")) {
   if (!${JSON.stringify(opts.ignoreUpdate ?? false)} && args.includes("--task-definition")) service.taskDefinition = after("--task-definition");
   if (!${JSON.stringify(opts.ignoreUpdate ?? false)} && args.includes("--desired-count")) service.desiredCount = Number(after("--desired-count"));
   if (!${JSON.stringify(opts.ignoreUpdate ?? false)}) service.deploymentId = "ecs-svc/" + name + "-" + (++s.revision);
+  if (s.stoppedInventory) delete s.taskInventory;
   s.updated = true;
-  if (${JSON.stringify(opts.failFirstUpdateAfterMutation ?? false)} && !s.failedFirstUpdate) {
+  s.drainPolls = ${JSON.stringify(opts.drainPolls ?? 0)};
+  s.retiringPolls = ${JSON.stringify(opts.rollingTasks?.retiringPolls ?? 0)};
+  s.targetHealthPolls = ${JSON.stringify(opts.rollingTasks?.targetHealthPolls ?? 0)};
+  s.blueGreenPolls = 0;
+  if (s.failNextUpdatesAfterMutation > 0 || (${JSON.stringify(opts.failFirstUpdateAfterMutation ?? false)} && !s.failedFirstUpdate)) {
+    if (s.failNextUpdatesAfterMutation > 0) s.failNextUpdatesAfterMutation--;
     s.failedFirstUpdate = true;
     save();
     console.error("UpdateServiceResponseLost");
@@ -312,6 +537,7 @@ else if (a.includes("dynamodb get-item")) {
   console.log(JSON.stringify(s.dynamo[key] ? { Item: s.dynamo[key] } : {}));
 }
 else if (a.includes("dynamodb transact-write-items")) {
+  if (s.failNextTransactions > 0) { s.failNextTransactions--; save(); console.error("TransactionRejected"); process.exit(1); }
   if (${JSON.stringify(opts.failTransactions ?? false)}) { console.error("TransactionRejected"); process.exit(1); }
   const failTransactionPuts = ${JSON.stringify(opts.failTransactionPuts ?? 0)};
   if (failTransactionPuts) {
@@ -319,7 +545,13 @@ else if (a.includes("dynamodb transact-write-items")) {
     save();
     if (s.transactAttempts <= failTransactionPuts) { console.error("TransactionRejected"); process.exit(1); }
   }
-  for (const write of JSON.parse(after("--transact-items"))) if (write.Put) s.dynamo[write.Put.Item.lockKey.S] = write.Put.Item;
+  for (const write of JSON.parse(after("--transact-items"))) {
+    if (write.Put) {
+      if (write.Put.ConditionExpression === "attribute_not_exists(lockKey)" && s.dynamo[write.Put.Item.lockKey.S]) { console.error("ConditionalCheckFailedException"); process.exit(1); }
+      s.dynamo[write.Put.Item.lockKey.S] = write.Put.Item;
+    }
+    if (write.Delete) delete s.dynamo[write.Delete.Key.lockKey.S];
+  }
   save();
   console.log("");
 }
@@ -335,39 +567,9 @@ else if (a.includes("s3api get-object")) {
   fs.writeFileSync(output, body);
   console.log("");
 }
-else if (a.includes("rds describe-db-instances")) console.log(JSON.stringify({ DBInstances: [{ DBInstanceStatus: process.env.AWS_FAKE_DB_STATUS ?? "available", BackupRetentionPeriod: Number(process.env.AWS_FAKE_DB_RETENTION ?? "7") }] }));
-else if (a.includes("rds create-db-snapshot")) {
-  s.rdsSnapshots = s.rdsSnapshots || [];
-  s.rdsSnapshots.push({ DBSnapshotIdentifier: after("--db-snapshot-identifier"), Status: ${JSON.stringify(opts.snapshotStatus ?? "available")}, SnapshotCreateTime: new Date(1700000000000 + s.rdsSnapshots.length * 1000).toISOString(), TagList: JSON.parse(after("--tags")) });
-  save();
-  console.log("");
-}
-else if (a.includes("rds describe-db-snapshots") && a.includes("--db-snapshot-identifier")) {
-  const failDescribes = ${JSON.stringify(opts.failSnapshotDescribes ?? 0)};
-  if (failDescribes) {
-    s.snapshotDescribeFailures = (s.snapshotDescribeFailures || 0) + 1;
-    save();
-    if (s.snapshotDescribeFailures <= failDescribes) { console.error("TransientSnapshotDescribeFailure"); process.exit(1); }
-  }
-  const found = (s.rdsSnapshots || []).filter((item) => item.DBSnapshotIdentifier === after("--db-snapshot-identifier"));
-  const creatingPolls = ${JSON.stringify(opts.snapshotCreatingPolls ?? 0)};
-  if (creatingPolls) {
-    s.snapshotPolls = (s.snapshotPolls || 0) + 1;
-    save();
-    if (s.snapshotPolls <= creatingPolls) for (const item of found) item.Status = "creating";
-  }
-  console.log(JSON.stringify({ DBSnapshots: found }));
-}
-else if (a.includes("rds describe-db-snapshots")) console.log(JSON.stringify({ DBSnapshots: s.rdsSnapshots || [] }));
-else if (a.includes("rds delete-db-snapshot") && ${JSON.stringify(opts.failSnapshotDelete ?? false)}) { console.error("SnapshotDeleteDenied"); process.exit(1); }
-else if (a.includes("rds delete-db-snapshot")) {
-  s.rdsSnapshots = (s.rdsSnapshots || []).filter((item) => item.DBSnapshotIdentifier !== after("--db-snapshot-identifier"));
-  save();
-  console.log("");
-}
+else if (a.includes("rds describe-db-instances")) console.log(JSON.stringify({ DBInstances: [{ DBInstanceStatus: process.env.AWS_FAKE_DB_STATUS ?? "available", BackupRetentionPeriod: Number(process.env.AWS_FAKE_DB_RETENTION ?? "7"), ...(process.env.AWS_FAKE_DB_RESTORABLE_AT === "" ? {} : { LatestRestorableTime: process.env.AWS_FAKE_DB_RESTORABLE_AT ?? new Date(Date.now() - 30000).toISOString() }) }] }));
 else console.log("");`,
-    frontService,
-    { coreHosts, targetGroups },
+    { ...door, statefulTargetHealth: Boolean(opts.rollingTasks) },
   );
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     if (init?.method === "PUT") {
@@ -397,20 +599,17 @@ const config: QmConfig = {
   orgId: "acme",
   publicUrl: "https://agent.acme.example",
   target: "aws",
-  services: ["core", "slack", "web-ui", "admin", "portal"],
+  services: ["core", "slack"],
   plugins: [],
   skills: [],
   imageOverrides: {},
   sandbox: {
     backend: "sprites",
     app: "acme-sandboxes",
-    image: `registry.fly.io/acme-sandboxes@sha256:${"b".repeat(64)}`,
     secretEnv: ["ACME_API_KEY"],
   },
   env: {
-    core: { HARNESS: "pi", AWS_DEPLOY_IMAGE: "acme-qm-sandbox", AWS_DEPLOY_IMAGE_VERSION: "1" },
-    admin: { ADMIN_BASE_PATH: "/admin" },
-    portal: { OIDC_CLIENT_ID: "client", PORTAL_EXPECTED_TEAM_ID: "T1" },
+    core: { AWS_DEPLOY_IMAGE: "acme-qm-sandbox", AWS_DEPLOY_IMAGE_VERSION: "1" },
   },
   aws: {
     accountId: "123456789012",
@@ -420,35 +619,19 @@ const config: QmConfig = {
     imageLabel: "release",
     secretsPrefix: "acme/qm/",
     networking: { cloudMapNamespace: "acme.internal" },
-    services: Object.fromEntries(
-      ["core", "web-ui", "admin", "portal"].map((name) => [
-        name,
-        {
-          ecrRepository: `qm-${name}`,
-          ecsService: `acme-${name}`,
-          cpu: name === "core" ? 2048 : 512,
-          memory: name === "core" ? 4096 : 1024,
-        },
-      ]),
-    ),
+    services: { core: { ecrRepository: "qm-core", ecsService: "acme-core", cpu: 2048, memory: 4096 } },
   },
 };
 
 test("AWS environment derives identity, public URLs, private wiring, and MicroVM coordinates", () => {
-  assert.deepEqual(serviceEnvironment(config, "web-ui"), {
-    CORE_API_URL: "http://core.acme.internal:8080",
-    CORE_ORG_ID: "acme",
-    PORT: "8080",
-    REQUIRE_SIGNED_PORTAL_IDENTITY: "1",
-    WEB_UI_PUBLIC_URL: "https://agent.acme.example",
-  });
   const core = serviceEnvironment(config, "core");
   assert.equal(core.ORG_ID, "acme");
   assert.equal(core.PUBLIC_WEB_URL, "https://agent.acme.example");
-  assert.equal(core.WEB_UI_PUBLIC_URL, "https://agent.acme.example");
+  assert.equal(core.PUBLIC_WEB_URL, "https://agent.acme.example");
+  assert.equal(core.PUBLIC_PORT, "8000");
+  assert.equal(core.PORTAL_XFF_TRUSTED_HOPS, "1");
+  assert.equal(core.REQUIRE_SIGNED_PORTAL_IDENTITY, undefined);
   assert.equal(core.SANDBOX_BACKEND, "sprites");
-  assert.equal(core.FLY_SANDBOX_APP_NAME, "acme-sandboxes");
-  assert.equal(core.FLY_BASE_IMAGE, config.sandbox!.image);
   assert.equal(core.AWS_SANDBOX_IMAGE, undefined);
   const { sandbox: _sandbox, ...rest } = config;
   const microvm = serviceEnvironment(rest as QmConfig, "core");
@@ -458,10 +641,6 @@ test("AWS environment derives identity, public URLs, private wiring, and MicroVM
   assert.equal(microvm.AWS_SANDBOX_IMAGE_VERSION, "1");
   assert.equal(microvm.AWS_SANDBOX_EXEC_ROLE_ARN, "arn:aws:iam::123456789012:role/acme-qm-microvm-exec");
   assert.equal(microvm.AWS_SANDBOX_S3_BUCKET, awsObjectStoreBucket(config));
-  assert.equal(microvm.FLY_BASE_IMAGE, undefined);
-  assert.equal(microvm.FLY_SANDBOX_APP_NAME, undefined);
-  assert.equal(core.SESSION_STORE, "postgres");
-  assert.equal(core.RUN_STORE, "postgres");
   assert.equal(core.SNAPSHOT_STORE, "s3");
   assert.equal(core.TRANSFER_STORE, "s3");
   assert.equal(core.S3_REGION, "us-west-2");
@@ -470,12 +649,30 @@ test("AWS environment derives identity, public URLs, private wiring, and MicroVM
   assert.equal(core.PORT, "8080");
 });
 
+test("AWS hosting preserves an explicit publishing provider independently of sandbox selection", () => {
+  for (const sandbox of [config.sandbox, undefined]) {
+    for (const provider of ["fly", "porter"]) {
+      const selected: QmConfig = {
+        ...config,
+        sandbox,
+        env: { ...config.env, core: { ...config.env.core, DEPLOY_PROVIDER: provider } },
+      };
+      const core = serviceEnvironment(selected, "core");
+      assert.equal(core.DEPLOY_PROVIDER, provider);
+      assert.equal(core.SANDBOX_BACKEND, sandbox?.backend ?? "aws");
+      assert.equal(core.SNAPSHOT_STORE, "s3");
+      assert.equal(serviceEnvironment(selected, "egress-proxy").DEPLOY_PROVIDER, undefined);
+    }
+  }
+});
+
 test("a configured bot identity lands in the AWS core task env and only there", () => {
   const branded = { ...config, botName: "straylight", orgName: "Straylight Industries" };
   const core = serviceEnvironment(branded, "core");
   assert.equal(core.ORG_BRAND_SELF_LABEL, "straylight");
   assert.equal(core.ORG_BRAND_ORG_NAME, "Straylight Industries");
-  assert.equal(serviceEnvironment(branded, "web-ui").ORG_BRAND_SELF_LABEL, undefined);
+  assert.equal(core.AUTH_BRAND_NAME, "straylight");
+  assert.equal(serviceEnvironment(branded, "egress-proxy").ORG_BRAND_SELF_LABEL, undefined);
   assert.equal(serviceEnvironment(config, "core").ORG_BRAND_SELF_LABEL, undefined);
 });
 
@@ -483,10 +680,10 @@ test("AWS routes security screen proxy configuration and its token only to core"
   const screened: QmConfig = {
     ...config,
     securityScreen: {
-      backend: "proxy",
+      mode: "enforce",
+      classifier: "proxy",
       provider: "example-screen",
       endpoint: "https://screen.example.test/classify",
-      rollout: "enforce",
     },
     secretEnv: { core: { SECURITY_SCREEN_PROXY_TOKEN: "EXAMPLE_SCREEN_TOKEN" } },
   };
@@ -495,14 +692,13 @@ test("AWS routes security screen proxy configuration and its token only to core"
       Object.entries(serviceEnvironment(screened, "core")).filter(([name]) => name.startsWith("SECURITY_SCREEN_")),
     ),
     {
-      SECURITY_SCREEN_BACKEND: "proxy",
+      SECURITY_SCREEN_CLASSIFIER: "proxy",
       SECURITY_SCREEN_PROXY_ENDPOINT: "https://screen.example.test/classify",
       SECURITY_SCREEN_PROXY_PROVIDER: "example-screen",
-      SECURITY_SCREEN_PROXY_ROLLOUT: "enforce",
     },
   );
   assert.deepEqual(
-    Object.keys(serviceEnvironment(screened, "web-ui")).filter((name) => name.startsWith("SECURITY_SCREEN_")),
+    Object.keys(serviceEnvironment(screened, "egress-proxy")).filter((name) => name.startsWith("SECURITY_SCREEN_")),
     [],
   );
   const image = `123456789012.dkr.ecr.us-west-2.amazonaws.com/qm-core@sha256:${"a".repeat(64)}`;
@@ -520,23 +716,20 @@ test("AWS fixes every workload listen port to its ECS port mapping", () => {
     ...config,
     env: {
       ...config.env,
-      core: { ...config.env.core, PORT: "9000" },
-      "web-ui": { PORT: "9001" },
-      admin: { ...config.env.admin, PORT: "9002" },
-      portal: { ...config.env.portal, PORT: "9003" },
+      core: { ...config.env.core, PORT: "9000", PUBLIC_PORT: "9100" },
     },
   };
-  for (const service of ["core", "web-ui", "admin", "portal"] as const) {
-    const def = configured.aws!.services[service]!;
-    const image = `123456789012.dkr.ecr.us-west-2.amazonaws.com/${def.ecrRepository}@sha256:${"a".repeat(64)}`;
-    const task = renderTaskDefinition(configured, service, image);
-    const container = task.containerDefinitions[0]!;
-    const environment = Object.fromEntries(
-      (container.environment as Array<{ name: string; value: string }>).map(({ name, value }) => [name, value]),
-    );
-    assert.equal(environment.PORT, "8080");
-    assert.deepEqual(container.portMappings, [{ containerPort: 8080, hostPort: 8080, protocol: "tcp" }]);
-  }
+  const image = `123456789012.dkr.ecr.us-west-2.amazonaws.com/qm-core@sha256:${"a".repeat(64)}`;
+  const container = renderTaskDefinition(configured, "core", image).containerDefinitions[0]!;
+  const environment = Object.fromEntries(
+    (container.environment as Array<{ name: string; value: string }>).map(({ name, value }) => [name, value]),
+  );
+  assert.equal(environment.PORT, "8080");
+  assert.equal(environment.PUBLIC_PORT, "8000");
+  assert.deepEqual(container.portMappings, [
+    { name: "core", containerPort: 8080, hostPort: 8080, protocol: "tcp", appProtocol: "http" },
+    { name: "core-public", containerPort: 8000, hostPort: 8000, protocol: "tcp", appProtocol: "http" },
+  ]);
 });
 
 test("AWS core receives the configured model and virtual-service environment", () => {
@@ -562,22 +755,19 @@ test("AWS required runtime settings cannot be overridden by config env", () => {
       ...config.env,
       core: {
         ...config.env.core,
-        SESSION_STORE: "memory",
-        RUN_STORE: "memory",
-        FLY_BASE_IMAGE: "repo:latest",
+        SNAPSHOT_STORE: "local",
+        TRANSFER_STORE: "local",
       },
     },
   };
   const core = serviceEnvironment(overridden, "core");
-  assert.equal(core.SESSION_STORE, "postgres");
-  assert.equal(core.RUN_STORE, "postgres");
+  assert.equal(core.SNAPSHOT_STORE, "s3");
+  assert.equal(core.TRANSFER_STORE, "s3");
   assert.equal(core.SANDBOX_BACKEND, "sprites");
-  assert.equal(core.FLY_BASE_IMAGE, config.sandbox!.image);
   const { sandbox: _sandbox, ...rest } = overridden;
   const microvm = serviceEnvironment(rest as QmConfig, "core");
-  assert.equal(microvm.SESSION_STORE, "postgres");
+  assert.equal(microvm.SNAPSHOT_STORE, "s3");
   assert.equal(microvm.SANDBOX_BACKEND, "aws");
-  assert.equal(microvm.FLY_BASE_IMAGE, undefined);
 });
 
 test("AWS deploy-role trust permits only the exact repository branch", () => {
@@ -709,6 +899,22 @@ test("AWS deploy-role trust accepts a subject list that contains the expected su
       ),
     /live subject: repo:acme@153323858\/deploy@1253778415:\*/,
   );
+  assert.doesNotThrow(() =>
+    assertGithubDeployTrust(
+      withSubjects(idPinned),
+      "123456789012",
+      "repo:acme@153323858/deploy@1253778415:environment:production",
+    ),
+  );
+  assert.throws(
+    () =>
+      assertGithubDeployTrust(
+        withSubjects(idPinned),
+        "123456789012",
+        "repo:acme@999/deploy@1253778415:environment:production",
+      ),
+    /only repo:acme@999\/deploy@1253778415:\* subjects/,
+  );
 });
 
 test("githubTrustSubject pins the deploy branch, never the working checkout's branch", () => {
@@ -754,12 +960,34 @@ test("githubTrustSubject pins the deploy branch, never the working checkout's br
       "repo:acme/vendored:ref:refs/heads/main",
       "an explicit deployBranch wins over tfvars",
     );
+    writeFileSync(
+      join(dir, "infra", "terraform.tfvars"),
+      'github_repository = "acme/vendored"\ngithub_subject_prefix = "repo:acme@123/vendored@456"\ngithub_ref = "refs/heads/deploy"\n',
+    );
+    assert.equal(
+      githubTrustSubject(dir),
+      "repo:acme@123/vendored@456:ref:refs/heads/deploy",
+      "an immutable GitHub OIDC prefix overrides the name-based prefix",
+    );
+    assert.equal(
+      githubTrustSubject(dir, undefined, "production"),
+      "repo:acme@123/vendored@456:environment:production",
+      "the immutable prefix also applies to environment subjects",
+    );
     process.env.GITHUB_REPOSITORY = "acme/from-actions";
     process.env.GITHUB_REF = "refs/heads/pr-branch";
     assert.equal(
       githubTrustSubject(dir),
-      "repo:acme/from-actions:ref:refs/heads/deploy",
-      "the workflow's own ref never shapes the expected trust",
+      "repo:acme@123/vendored@456:ref:refs/heads/deploy",
+      "the deployment's immutable prefix and ref shape the expected trust",
+    );
+    writeFileSync(
+      join(dir, "infra", "terraform.tfvars"),
+      'github_repository = "acme/vendored"\ngithub_subject_prefix = "repo:acme/vendored:environment:production"\ngithub_ref = "refs/heads/deploy"\n',
+    );
+    assert.throws(
+      () => githubTrustSubject(dir),
+      /github_subject_prefix must be an exact repo:owner\/repository prefix/,
     );
     writeFileSync(
       join(dir, "infra", "terraform.tfvars"),
@@ -811,7 +1039,7 @@ test("AWS deploy refuses the HTTP bootstrap before any AWS mutation", async () =
 
 test("AWS deploy requires the live ALB listener to match the HTTPS public URL", async () => {
   const dir = mkdtempSync(join(tmpdir(), "qm-aws-live-listener-"));
-  const fake = fakeAws(dir, `console.log("");`);
+  const fake = statefulAws(dir, config);
   const prior = process.env.AWS_FAKE_LISTENER_PROTOCOL;
   process.env.AWS_FAKE_LISTENER_PROTOCOL = "HTTP";
   try {
@@ -850,6 +1078,42 @@ test("AWS deploy binds its public origin DNS to this stack's ALB", async () => {
   }
 });
 
+test("AWS deploy can prepare an exact candidate on the inactive production stack", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-aws-inactive-candidate-"));
+  const candidatePath = join(dir, "candidate.json");
+  writeFileSync(
+    candidatePath,
+    JSON.stringify({
+      contract: 1,
+      accountId: "123456789012",
+      region: "us-west-2",
+      label: "candidate-deadbeef",
+      images: {
+        core: `123456789012.dkr.ecr.us-west-2.amazonaws.com/qm-core@sha256:${"a".repeat(64)}`,
+      },
+      imageProvenance: { core: { kind: "source-build", source: "checkout" } },
+      architectures: { core: "amd64" },
+    }),
+  );
+  const single = oneServiceConfig();
+  const fake = statefulAws(dir, single);
+  const prior = process.env.AWS_FAKE_ALB_DNS;
+  process.env.AWS_FAKE_ALB_DNS = "192.0.2.1";
+  try {
+    await awsUp(single, dir, { yes: true, candidate: candidatePath, inactive: true });
+    assert.match(readFileSync(fake.log, "utf8"), /ecs update-service/);
+    await assert.rejects(
+      () => awsUp(single, dir, { yes: true, inactive: true }),
+      /--inactive is only valid for an exact candidate deployment/,
+    );
+  } finally {
+    if (prior === undefined) delete process.env.AWS_FAKE_ALB_DNS;
+    else process.env.AWS_FAKE_ALB_DNS = prior;
+    fake.restore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("AWS deploy requires the exact active successful MicroVM image version", async () => {
   const dir = mkdtempSync(join(tmpdir(), "qm-aws-image-version-"));
   const fake = statefulAws(dir, oneServiceConfig());
@@ -875,18 +1139,14 @@ test("AWS deploy requires the exact active successful MicroVM image version", as
   }
 });
 
-test("AWS deploy requires the live core-only ALB to default 404 and expose exactly /v1/*", async () => {
+test("AWS deploy requires the live ALB to send everything but declared routes to core's front door", async () => {
   const dir = mkdtempSync(join(tmpdir(), "qm-aws-live-routing-"));
   const run = async (
-    env:
-      | "AWS_FAKE_DEFAULT_FORWARD"
-      | "AWS_FAKE_NO_CORE_RULE"
-      | "AWS_FAKE_EXTRA_ACTION"
-      | "AWS_FAKE_EXTRA_CONDITION"
-      | "AWS_FAKE_EXTRA_RULE",
+    env: "AWS_FAKE_DEFAULT_404" | "AWS_FAKE_DEFAULT_FORWARD" | "AWS_FAKE_EXTRA_RULE",
     expected: RegExp,
+    blueGreen = false,
   ): Promise<void> => {
-    const fake = statefulAws(dir, oneServiceConfig());
+    const fake = statefulAws(dir, oneServiceConfig(), {}, blueGreen ? { blueGreenBakePolls: 1 } : {});
     const prior = process.env[env];
     process.env[env] = "1";
     try {
@@ -902,30 +1162,120 @@ test("AWS deploy requires the live core-only ALB to default 404 and expose exact
     }
   };
   try {
-    await run("AWS_FAKE_DEFAULT_FORWARD", /non-portal listener default must return a fixed 404 response/);
-    await run("AWS_FAKE_NO_CORE_RULE", /non-portal ALB must route only \/v1\/\* directly to core/);
-    await run("AWS_FAKE_EXTRA_ACTION", /non-portal ALB must route only \/v1\/\* directly to core/);
-    await run("AWS_FAKE_EXTRA_CONDITION", /non-portal ALB must route only \/v1\/\* directly to core/);
-    await run("AWS_FAKE_EXTRA_RULE", /non-portal ALB has unexpected non-default rules/);
-    const portal = statefulAws(dir, config);
-    const priorExtraRule = process.env.AWS_FAKE_EXTRA_RULE;
-    process.env.AWS_FAKE_EXTRA_RULE = "1";
-    try {
-      await assert.rejects(
-        () => awsUp(config, dir, { yes: true }),
-        /portal mode must not expose non-default ALB rules/,
-      );
-    } finally {
-      if (priorExtraRule === undefined) delete process.env.AWS_FAKE_EXTRA_RULE;
-      else process.env.AWS_FAKE_EXTRA_RULE = priorExtraRule;
-      portal.restore();
-    }
+    await run("AWS_FAKE_DEFAULT_404", /listener default does not route only to the core front door/);
+    await run("AWS_FAKE_EXTRA_RULE", /ALB has non-default rules beyond the declared plugin and core API routes/);
+    await run("AWS_FAKE_DEFAULT_FORWARD", /blue\/green listener default must return a fixed 404 response/, true);
+    await run("AWS_FAKE_EXTRA_RULE", /blue\/green ALB has unexpected non-default rules/, true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("AWS portal ALB adopts pinned target groups and requires exactly the env-derived host rules", async () => {
+test("AWS routes a separate apiUrl host and apps domain straight to core's API target group", () => {
+  const configured: QmConfig = {
+    ...config,
+    apiUrl: "https://api.agent.acme.example",
+    env: { ...config.env, core: { ...config.env.core, AWS_DEPLOY_APPS_DOMAIN: "apps.agent.acme.example" } },
+  };
+  const hosts = awsCoreHostnames(configured);
+  assert.deepEqual(hosts, ["api.agent.acme.example", "*.apps.agent.acme.example"]);
+  const front = targetGroupArn(awsTargetGroupName(config, "core-public"));
+  for (const blueGreen of [false, true]) {
+    const check = (
+      door: FrontDoor,
+      routed: QmConfig,
+      attachments: Array<Record<string, unknown>>,
+      expected?: RegExp,
+    ) => {
+      const dir = mkdtempSync(join(tmpdir(), "qm-aws-core-api-"));
+      const fake = fakeAws(dir, "", door);
+      try {
+        const services = new Map([["core", { loadBalancers: attachments }]]);
+        if (expected) assert.throws(() => assertAwsPublicRouting(routed, services), expected);
+        else
+          assert.deepEqual([...assertAwsPublicRouting(routed, services)].sort(), [
+            ["core", targetGroupArn(door.apiTargetGroup ?? "core-api")],
+            ["core-public", front],
+          ]);
+      } finally {
+        fake.restore();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    };
+    const door: FrontDoor = { blueGreen, apiHosts: hosts };
+    const attached = frontDoorAttachments(door);
+    const unattached =
+      /ECS service core must be attached to one target group on container port 8080 for core's API host rules \(api\.agent\.acme\.example, \*\.apps\.agent\.acme\.example\)/;
+    const legacy = { ...door, apiTargetGroup: "legacy-api-tg" };
+    check(door, configured, attached);
+    check(legacy, configured, frontDoorAttachments(legacy));
+    check({ blueGreen }, configured, frontDoorAttachments({ blueGreen }), unattached);
+    check(door, configured, attached.slice(0, 1), unattached);
+    check(door, configured, [attached[0]!, { ...attached[1]!, containerPort: 8000 }], unattached);
+    check(
+      door,
+      configured,
+      [attached[0]!, { ...attached[1]!, targetGroupArn: targetGroupArn("elsewhere") }],
+      /target group for core is missing/,
+    );
+    check(
+      { blueGreen, apiHosts: ["api.agent.acme.example"] },
+      configured,
+      attached,
+      blueGreen
+        ? /blue\/green ALB rule for core does not match its production route/
+        : /core API host rules must route api\.agent\.acme\.example, \*\.apps\.agent\.acme\.example to core's API target group/,
+    );
+    check(
+      { blueGreen, apiHosts: [...hosts, "other.example"] },
+      configured,
+      attached,
+      blueGreen
+        ? /blue\/green ALB rule for core does not match its production route/
+        : /core API host rules must match only api\.agent\.acme\.example, \*\.apps\.agent\.acme\.example by host header/,
+    );
+    check(door, config, frontDoorAttachments({ blueGreen }), /ALB has target groups for private or unknown services/);
+    if (blueGreen)
+      check(
+        door,
+        { ...configured, env: config.env, aws: { ...config.aws!, sharedAlb: true, alb: "shared" } },
+        attached,
+        /shared ALB requires one blue\/green core front-door ingress without additional public routes/,
+      );
+  }
+});
+
+test("AWS live routing rejects a core host rule when no separate apiUrl host or apps domain is configured", () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-aws-front-door-"));
+  for (const blueGreen of [false, true]) {
+    const fake = fakeAws(dir, "", { blueGreen });
+    const attached = new Map([["core", { loadBalancers: frontDoorAttachments({ blueGreen }) }]]);
+    try {
+      process.env.AWS_FAKE_CORE_HOST_RULE = targetGroupArn(awsTargetGroupName(config, "core-public"));
+      assert.throws(
+        () => assertAwsPublicRouting(config, attached),
+        blueGreen
+          ? /blue\/green ALB has unexpected non-default rules/
+          : /non-default rules beyond the declared plugin and core API routes/,
+      );
+      delete process.env.AWS_FAKE_CORE_HOST_RULE;
+      if (blueGreen) {
+        process.env.AWS_FAKE_FRONT_DOOR_HOST = "1";
+        assert.throws(
+          () => assertAwsPublicRouting(config, attached),
+          /blue\/green ALB rule for core-public does not match its production route/,
+        );
+      }
+    } finally {
+      delete process.env.AWS_FAKE_CORE_HOST_RULE;
+      delete process.env.AWS_FAKE_FRONT_DOOR_HOST;
+      fake.restore();
+    }
+  }
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("AWS up deploys core attached to its front-door and API target groups for a separate apiUrl host and apps domain", async () => {
   const dir = mkdtempSync(join(tmpdir(), "qm-aws-host-split-"));
   const dockerBin = join(dir, "docker");
   writeFileSync(dockerBin, `#!/usr/bin/env node\nconsole.log("Digest: sha256:${"a".repeat(64)}");\n`);
@@ -939,24 +1289,11 @@ test("AWS portal ALB adopts pinned target groups and requires exactly the env-de
       ...config.env,
       core: { ...config.env.core, ...(hosts.appsDomain ? { AWS_DEPLOY_APPS_DOMAIN: hosts.appsDomain } : {}) },
     },
-    aws: {
-      ...config.aws!,
-      services: {
-        ...config.aws!.services,
-        core: { ...config.aws!.services.core!, targetGroup: "legacy-core-tg" },
-        portal: { ...config.aws!.services.portal!, targetGroup: "legacy-portal-tg" },
-      },
-    },
   });
   const bothHosts = { apiUrl: "https://api.agent.acme.example", appsDomain: "apps.agent.acme.example" };
   const run = async (
     configured: QmConfig,
-    env?:
-      | "AWS_FAKE_NO_CORE_RULE"
-      | "AWS_FAKE_EXTRA_RULE"
-      | "AWS_FAKE_WRONG_RULE_TARGET"
-      | "AWS_FAKE_WRONG_RULE_HOST"
-      | "AWS_FAKE_PUBLIC_API_URL",
+    env?: "AWS_FAKE_CORE_HOST_RULE" | "AWS_FAKE_PUBLIC_API_URL",
     expected?: RegExp,
     envValue = "1",
   ): Promise<void> => {
@@ -966,8 +1303,6 @@ test("AWS portal ALB adopts pinned target groups and requires exactly the env-de
     try {
       if (expected) await assert.rejects(() => awsUp(configured, dir, { dryRun: true }), expected);
       else await awsUp(configured, dir, { dryRun: true });
-      if (!expected || (env && env !== "AWS_FAKE_PUBLIC_API_URL"))
-        assert.match(readFileSync(fake.log, "utf8"), /elbv2 describe-rules/);
     } finally {
       if (env) {
         if (prior === undefined) delete process.env[env];
@@ -980,24 +1315,11 @@ test("AWS portal ALB adopts pinned target groups and requires exactly the env-de
     await run(hostSplitConfig(bothHosts));
     await run(hostSplitConfig({ apiUrl: bothHosts.apiUrl }));
     await run(hostSplitConfig({ appsDomain: bothHosts.appsDomain }));
-    await run(hostSplitConfig({ apiUrl: "https://API.agent.acme.example", appsDomain: "APPS.agent.acme.example." }));
-    await run(hostSplitConfig({ apiUrl: config.publicUrl }));
     await run(
-      hostSplitConfig(bothHosts),
-      "AWS_FAKE_NO_CORE_RULE",
-      /host rules must route exactly api\.agent\.acme\.example, \*\.apps\.agent\.acme\.example to core \(live: none\)/,
-    );
-    await run(hostSplitConfig(bothHosts), "AWS_FAKE_EXTRA_RULE", /not a single host-header forward to core/);
-    await run(hostSplitConfig(bothHosts), "AWS_FAKE_WRONG_RULE_TARGET", /not a single host-header forward to core/);
-    await run(
-      hostSplitConfig(bothHosts),
-      "AWS_FAKE_WRONG_RULE_HOST",
-      /host rules must route exactly .* \(live: other\.example, \*\.apps\.agent\.acme\.example\)/,
-    );
-    await run(
-      hostSplitConfig({ appsDomain: "*.apps.agent.acme.example" }),
-      undefined,
-      /env\.core\.AWS_DEPLOY_APPS_DOMAIN .* does not derive a valid ALB host-header hostname/,
+      hostSplitConfig({}),
+      "AWS_FAKE_CORE_HOST_RULE",
+      /ALB has non-default rules beyond the declared plugin and core API routes/,
+      targetGroupArn(awsTargetGroupName(config, "core-public")),
     );
     await run(
       hostSplitConfig(bothHosts),
@@ -1016,9 +1338,9 @@ test("AWS up scales services to the configured desired count and live check flag
   const dockerBin = join(dir, "docker");
   writeFileSync(dockerBin, `#!/usr/bin/env node\nconsole.log("Digest: sha256:${"a".repeat(64)}");\n`);
   chmodSync(dockerBin, 0o755);
-  const scaled = (): QmConfig => {
+  const scaled = (desiredCount = 2): QmConfig => {
     const base = oneServiceConfig();
-    return { ...base, aws: { ...base.aws!, services: { core: { ...base.aws!.services.core!, desiredCount: 2 } } } };
+    return { ...base, aws: { ...base.aws!, services: { core: { ...base.aws!.services.core!, desiredCount } } } };
   };
   const fake = statefulAws(dir, scaled());
   const priorPath = process.env.PATH;
@@ -1030,19 +1352,27 @@ test("AWS up scales services to the configured desired count and live check flag
     assert.equal(state.services["acme-core"].desiredCount, 2);
     assert.match(readFileSync(fake.log, "utf8"), /ecs update-service .*--desired-count 2/);
     await assert.doesNotReject(() => awsCheckLive(scaled(), { report: false }));
+    await awsUp(scaled(3), dir, { yes: true });
+    const rescaled = JSON.parse(readFileSync(fake.state, "utf8"));
+    const currentId = rescaled.dynamo["deployment/current"].manifestId.S;
+    const current = JSON.parse(rescaled.dynamo[`deployment/manifest/${currentId}`].manifest.S);
+    assert.deepEqual(current.counts, { core: 3 });
+    await awsRollback(scaled(3));
+    const rolledBack = JSON.parse(readFileSync(fake.state, "utf8"));
+    assert.equal(rolledBack.services["acme-core"].desiredCount, 2);
     assert.match(
       readFileSync(fake.log, "utf8"),
-      /ecs run-task .*postdeploy-smoke\.ts.*session.*http:\/\/core\.acme\.internal:8080/,
+      /ecs run-task .*postdeploy-smoke\.ts.*session.*http:\/\/10\.0\.1\.8:8080/,
     );
     process.env.AWS_FAKE_CANARY_EXIT = "1";
     await assert.rejects(
       () => awsCheckLive(scaled(), { report: false }),
-      /core: private live session smoke failed: canary task exited 1/,
+      /core: private live session smoke failed: AWS canary task arn:aws:ecs:us-west-2:123456789012:task\/canary exited 1: Essential container in task exited/,
     );
     if (priorCanaryExit === undefined) delete process.env.AWS_FAKE_CANARY_EXIT;
     else process.env.AWS_FAKE_CANARY_EXIT = priorCanaryExit;
-    state.services["acme-core"].desiredCount = 1;
-    writeFileSync(fake.state, JSON.stringify(state));
+    rolledBack.services["acme-core"].desiredCount = 1;
+    writeFileSync(fake.state, JSON.stringify(rolledBack));
     await assert.rejects(
       () => awsCheckLive(scaled(), { report: false }),
       /core: runtime is ACTIVE with 1\/1 running, expected 2/,
@@ -1056,15 +1386,63 @@ test("AWS up scales services to the configured desired count and live check flag
   }
 });
 
-test("AWS up snapshots the database under the lease before any mutation and records it in the manifest", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "qm-aws-db-snapshot-"));
+test("AWS up reapplies the recorded layer after starting a stopped core", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-aws-stopped-layer-"));
   const dockerBin = join(dir, "docker");
   writeFileSync(dockerBin, `#!/usr/bin/env node\nconsole.log("Digest: sha256:${"a".repeat(64)}");\n`);
   chmodSync(dockerBin, 0o755);
   const single = oneServiceConfig();
-  const fake = statefulAws(dir, single, {}, { snapshotCreatingPolls: 2 });
+  const fake = statefulAws(dir, single);
   const priorPath = process.env.PATH;
   process.env.PATH = `${dir}:${priorPath}`;
+  try {
+    await awsUp(single, dir, { yes: true, sandboxDir: dir });
+    const stopped = JSON.parse(readFileSync(fake.state, "utf8"));
+    const previousId = stopped.dynamo["deployment/current"].manifestId.S;
+    const previous = JSON.parse(stopped.dynamo[`deployment/manifest/${previousId}`].manifest.S);
+    stopped.services["acme-core"].desiredCount = 0;
+    writeFileSync(fake.state, JSON.stringify(stopped));
+    const fetchLayer = globalThis.fetch;
+    const writes: string[] = [];
+    let stoppedReads = 0;
+    globalThis.fetch = async (url, init) => {
+      if (String(url).includes("/v1/deployment-layer")) {
+        const current = JSON.parse(readFileSync(fake.state, "utf8"));
+        if (current.services["acme-core"].desiredCount === 0) {
+          stoppedReads++;
+          return new Response("core is stopped", { status: 503 });
+        }
+        if (init?.method === "PUT") writes.push(String(init.body));
+      }
+      return fetchLayer(url, init);
+    };
+    await awsUp(single, dir, { yes: true, sandboxDir: dir });
+    const resumed = JSON.parse(readFileSync(fake.state, "utf8"));
+    const currentId = resumed.dynamo["deployment/current"].manifestId.S;
+    const current = JSON.parse(resumed.dynamo[`deployment/manifest/${currentId}`].manifest.S);
+    assert.equal(stoppedReads, 0);
+    assert.deepEqual(writes, [EMPTY_LAYER_BODY]);
+    assert.equal(resumed.services["acme-core"].desiredCount, 1);
+    assert.deepEqual(current.layer, previous.layer);
+  } finally {
+    process.env.PATH = priorPath;
+    fake.restore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AWS up records a restore point before mutation during storage optimization", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-aws-db-restore-point-"));
+  const dockerBin = join(dir, "docker");
+  writeFileSync(dockerBin, `#!/usr/bin/env node\nconsole.log("Digest: sha256:${"a".repeat(64)}");\n`);
+  chmodSync(dockerBin, 0o755);
+  const single = oneServiceConfig();
+  const fake = statefulAws(dir, single);
+  const priorPath = process.env.PATH;
+  process.env.PATH = `${dir}:${priorPath}`;
+  const priorStatus = process.env.AWS_FAKE_DB_STATUS;
+  process.env.AWS_FAKE_DB_STATUS = "storage-optimization";
+  const started = Date.now();
   try {
     await awsUp(single, dir, { dryRun: true });
     assert.doesNotMatch(readFileSync(fake.log, "utf8"), /rds /, "plan is read-only and never touches RDS");
@@ -1072,8 +1450,6 @@ test("AWS up snapshots the database under the lease before any mutation and reco
     const calls = readFileSync(fake.log, "utf8");
     const lease = calls.indexOf("dynamodb put-item");
     const health = calls.indexOf("rds describe-db-instances --db-instance-identifier acme-qm-core");
-    const create = calls.indexOf("rds create-db-snapshot");
-    const wait = calls.indexOf("rds describe-db-snapshots --db-snapshot-identifier", create);
     const firstMutation = Math.min(
       ...[
         "s3api put-object",
@@ -1086,36 +1462,29 @@ test("AWS up snapshots the database under the lease before any mutation and reco
         .concat(calls.indexOf("dynamodb put-item", lease + 1))
         .filter((index) => index >= 0),
     );
-    assert.ok(lease >= 0 && lease < health, "the snapshot happens under the deploy lease");
-    assert.ok(health < create && create < wait, "health is verified before creating, and the snapshot is awaited");
-    assert.ok(wait < firstMutation, "the snapshot completes before the first mutation");
-    assert.equal(
-      calls.match(/rds describe-db-snapshots --db-snapshot-identifier/g)?.length,
-      3,
-      "the wait polls through creating until the snapshot is available",
-    );
+    assert.ok(lease >= 0 && lease < health, "the restore-point check happens under the deploy lease");
+    assert.ok(health < firstMutation, "the restore point is verified before the first mutation");
+    assert.doesNotMatch(calls, /rds create-db-snapshot|rds describe-db-snapshots|rds delete-db-snapshot/);
     const state = JSON.parse(readFileSync(fake.state, "utf8"));
     const manifestId = state.dynamo["deployment/current"].manifestId.S as string;
     const manifest = JSON.parse(state.dynamo[`deployment/manifest/${manifestId}`].manifest.S) as {
-      dbSnapshot?: string;
+      dbRestorePoint?: string;
     };
-    assert.equal(
-      manifest.dbSnapshot,
-      `acme-qm-core-predeploy-${manifestId}`,
-      "the snapshot is named after the manifest it precedes",
-    );
-    assert.deepEqual(
-      (state.rdsSnapshots as Array<{ DBSnapshotIdentifier: string }>).map((item) => item.DBSnapshotIdentifier),
-      [`acme-qm-core-predeploy-${manifestId}`],
+    const restorePoint = Date.parse(manifest.dbRestorePoint ?? "");
+    assert.ok(
+      restorePoint >= started && restorePoint <= Date.now(),
+      "the manifest records the pre-deploy restore timestamp",
     );
   } finally {
+    if (priorStatus === undefined) delete process.env.AWS_FAKE_DB_STATUS;
+    else process.env.AWS_FAKE_DB_STATUS = priorStatus;
     process.env.PATH = priorPath;
     fake.restore();
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("AWS up refuses to mutate when the database is unavailable or keeps no automated backups", async () => {
+test("AWS up refuses to mutate when the database is unavailable, keeps no automated backups, or has a stale restore point", async () => {
   const dir = mkdtempSync(join(tmpdir(), "qm-aws-db-unhealthy-"));
   const single = oneServiceConfig();
   const fake = statefulAws(dir, single);
@@ -1127,7 +1496,7 @@ test("AWS up refuses to mutate when the database is unavailable or keeps no auto
       () => awsUp(single, dir, { yes: true }),
       /database acme-qm-core is backing-up; refusing to deploy/,
     );
-    delete process.env.AWS_FAKE_DB_STATUS;
+    process.env.AWS_FAKE_DB_STATUS = "storage-optimization";
     process.env.AWS_FAKE_DB_RETENTION = "0";
     await assert.rejects(
       () => awsUp(single, dir, { yes: true }),
@@ -1139,6 +1508,16 @@ test("AWS up refuses to mutate when the database is unavailable or keeps no auto
       () => awsUp(strict, dir, { yes: true }),
       /keeps 7 day\(s\) of automated backups, below the required 35/,
     );
+    process.env.AWS_FAKE_DB_RESTORABLE_AT = "";
+    await assert.rejects(
+      () => awsUp(single, dir, { yes: true }),
+      /reports no LatestRestorableTime; point-in-time recovery is not active/,
+    );
+    process.env.AWS_FAKE_DB_RESTORABLE_AT = new Date(Date.now() - 3_600_000).toISOString();
+    await assert.rejects(
+      () => awsUp(single, dir, { yes: true }),
+      /its continuous backup stream is behind, refusing to deploy without a fresh restore point/,
+    );
     const calls = readFileSync(fake.log, "utf8");
     assert.doesNotMatch(calls, /rds create-db-snapshot|ecr get-login-password|ecs update-service|s3api put-object/);
   } finally {
@@ -1146,12 +1525,13 @@ test("AWS up refuses to mutate when the database is unavailable or keeps no auto
     else process.env.AWS_FAKE_DB_STATUS = priorStatus;
     if (priorRetention === undefined) delete process.env.AWS_FAKE_DB_RETENTION;
     else process.env.AWS_FAKE_DB_RETENTION = priorRetention;
+    delete process.env.AWS_FAKE_DB_RESTORABLE_AT;
     fake.restore();
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("aws.predeployDbSnapshot false skips the snapshot without touching RDS", async () => {
+test("aws.predeployDbSnapshot false skips the restore-point check without touching RDS", async () => {
   const dir = mkdtempSync(join(tmpdir(), "qm-aws-db-disabled-"));
   const dockerBin = join(dir, "docker");
   writeFileSync(dockerBin, `#!/usr/bin/env node\nconsole.log("Digest: sha256:${"a".repeat(64)}");\n`);
@@ -1167,9 +1547,9 @@ test("aws.predeployDbSnapshot false skips the snapshot without touching RDS", as
     const state = JSON.parse(readFileSync(fake.state, "utf8"));
     const manifestId = state.dynamo["deployment/current"].manifestId.S as string;
     const manifest = JSON.parse(state.dynamo[`deployment/manifest/${manifestId}`].manifest.S) as {
-      dbSnapshot?: string;
+      dbRestorePoint?: string;
     };
-    assert.equal(manifest.dbSnapshot, undefined);
+    assert.equal(manifest.dbRestorePoint, undefined);
   } finally {
     process.env.PATH = priorPath;
     fake.restore();
@@ -1177,206 +1557,7 @@ test("aws.predeployDbSnapshot false skips the snapshot without touching RDS", as
   }
 });
 
-test("AWS up prunes pre-deploy snapshots beyond the bound, legacy untagged ones included, and never manifest-referenced, foreign, or operator snapshots", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "qm-aws-db-prune-"));
-  const dockerBin = join(dir, "docker");
-  writeFileSync(dockerBin, `#!/usr/bin/env node\nconsole.log("Digest: sha256:${"a".repeat(64)}");\n`);
-  chmodSync(dockerBin, 0o755);
-  const single = oneServiceConfig();
-  const clusterTag = [
-    { Key: "ManagedBy", Value: "qm-cli" },
-    { Key: "QmCluster", Value: "acme-qm" },
-  ];
-  const fake = statefulAws(
-    dir,
-    single,
-    manifestItems(
-      [
-        {
-          id: "current",
-          imageLabel: "release",
-          dbSnapshot: "acme-qm-core-predeploy-oldest",
-          tasks: { core: "arn:aws:ecs:us-west-2:123456789012:task-definition/acme-core:1" },
-        },
-      ],
-      "current",
-    ),
-  );
-  const state = JSON.parse(readFileSync(fake.state, "utf8"));
-  state.rdsSnapshots = [
-    {
-      DBSnapshotIdentifier: "acme-qm-core-predeploy-oldest",
-      Status: "available",
-      SnapshotCreateTime: "2026-01-01T00:00:00.000Z",
-      TagList: clusterTag,
-    },
-    {
-      DBSnapshotIdentifier: "acme-qm-core-predeploy-older",
-      Status: "available",
-      SnapshotCreateTime: "2026-01-02T00:00:00.000Z",
-      TagList: clusterTag,
-    },
-    {
-      DBSnapshotIdentifier: "acme-qm-core-predeploy-newest",
-      Status: "available",
-      SnapshotCreateTime: "2026-01-03T00:00:00.000Z",
-      TagList: clusterTag,
-    },
-    { DBSnapshotIdentifier: "acme-qm-core-predeploy-aborted", Status: "creating", TagList: clusterTag },
-    {
-      DBSnapshotIdentifier: "acme-qm-core-predeploy-legacy",
-      Status: "available",
-      SnapshotCreateTime: "2026-01-01T12:00:00.000Z",
-      TagList: [{ Key: "ManagedBy", Value: "qm-cli" }],
-    },
-    {
-      DBSnapshotIdentifier: "acme-qm-core-predeploy-foreign",
-      Status: "available",
-      SnapshotCreateTime: "2026-01-01T00:00:00.000Z",
-      TagList: [
-        { Key: "ManagedBy", Value: "qm-cli" },
-        { Key: "QmCluster", Value: "other-qm" },
-      ],
-    },
-    {
-      DBSnapshotIdentifier: "acme-qm-core-operator-kept",
-      Status: "available",
-      SnapshotCreateTime: "2020-01-01T00:00:00.000Z",
-    },
-  ];
-  writeFileSync(fake.state, JSON.stringify(state));
-  const priorPath = process.env.PATH;
-  const priorKeep = process.env.QM_AWS_DB_SNAPSHOT_KEEP;
-  process.env.PATH = `${dir}:${priorPath}`;
-  process.env.QM_AWS_DB_SNAPSHOT_KEEP = "2";
-  try {
-    await awsUp(single, dir, { yes: true });
-    const after = JSON.parse(readFileSync(fake.state, "utf8"));
-    const kept = (after.rdsSnapshots as Array<{ DBSnapshotIdentifier: string }>)
-      .map((item) => item.DBSnapshotIdentifier)
-      .sort();
-    const manifestId = after.dynamo["deployment/current"].manifestId.S as string;
-    assert.notEqual(manifestId, "current", "the deploy records a new manifest");
-    assert.deepEqual(
-      kept,
-      [
-        "acme-qm-core-operator-kept",
-        "acme-qm-core-predeploy-aborted",
-        "acme-qm-core-predeploy-foreign",
-        "acme-qm-core-predeploy-oldest",
-        `acme-qm-core-predeploy-${manifestId}`,
-      ].sort(),
-    );
-  } finally {
-    process.env.PATH = priorPath;
-    if (priorKeep === undefined) delete process.env.QM_AWS_DB_SNAPSHOT_KEEP;
-    else process.env.QM_AWS_DB_SNAPSHOT_KEEP = priorKeep;
-    fake.restore();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("AWS up fails closed when the snapshot reports an unexpected status or never becomes available", async () => {
-  const single = oneServiceConfig();
-  const brokenDir = mkdtempSync(join(tmpdir(), "qm-aws-db-broken-"));
-  const broken = statefulAws(brokenDir, single, {}, { snapshotStatus: "error" });
-  try {
-    await assert.rejects(
-      () => awsUp(single, brokenDir, { yes: true }),
-      /pre-deploy database snapshot .* is error instead of creating/,
-    );
-    assert.doesNotMatch(readFileSync(broken.log, "utf8"), /ecr get-login-password|ecs update-service|s3api put-object/);
-  } finally {
-    broken.restore();
-    rmSync(brokenDir, { recursive: true, force: true });
-  }
-  const stuckDir = mkdtempSync(join(tmpdir(), "qm-aws-db-stuck-"));
-  const stuck = statefulAws(stuckDir, single, {}, { snapshotCreatingPolls: 10_000 });
-  const priorDeadline = process.env.QM_AWS_DB_SNAPSHOT_DEADLINE_MS;
-  process.env.QM_AWS_DB_SNAPSHOT_DEADLINE_MS = "40";
-  try {
-    await assert.rejects(
-      () => awsUp(single, stuckDir, { yes: true }),
-      /timed out waiting for pre-deploy database snapshot/,
-    );
-    assert.doesNotMatch(readFileSync(stuck.log, "utf8"), /ecr get-login-password|ecs update-service|s3api put-object/);
-  } finally {
-    if (priorDeadline === undefined) delete process.env.QM_AWS_DB_SNAPSHOT_DEADLINE_MS;
-    else process.env.QM_AWS_DB_SNAPSHOT_DEADLINE_MS = priorDeadline;
-    stuck.restore();
-    rmSync(stuckDir, { recursive: true, force: true });
-  }
-});
-
-test("a snapshot prune failure warns without failing the deploy", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "qm-aws-db-prune-warn-"));
-  const dockerBin = join(dir, "docker");
-  writeFileSync(dockerBin, `#!/usr/bin/env node\nconsole.log("Digest: sha256:${"a".repeat(64)}");\n`);
-  chmodSync(dockerBin, 0o755);
-  const single = oneServiceConfig();
-  const fake = statefulAws(dir, single, {}, { failSnapshotDelete: true });
-  const state = JSON.parse(readFileSync(fake.state, "utf8"));
-  state.rdsSnapshots = [
-    {
-      DBSnapshotIdentifier: "acme-qm-core-predeploy-stale",
-      Status: "available",
-      SnapshotCreateTime: "2026-01-01T00:00:00.000Z",
-      TagList: [{ Key: "QmCluster", Value: "acme-qm" }],
-    },
-  ];
-  writeFileSync(fake.state, JSON.stringify(state));
-  const priorPath = process.env.PATH;
-  const priorKeep = process.env.QM_AWS_DB_SNAPSHOT_KEEP;
-  process.env.PATH = `${dir}:${priorPath}`;
-  process.env.QM_AWS_DB_SNAPSHOT_KEEP = "1";
-  const warnings: string[] = [];
-  const warnLog = console.warn;
-  console.warn = (...parts: unknown[]): void => void warnings.push(parts.join(" "));
-  try {
-    await awsUp(single, dir, { yes: true });
-    assert.match(warnings.join("\n"), /could not prune pre-deploy database snapshot acme-qm-core-predeploy-stale/);
-    const after = JSON.parse(readFileSync(fake.state, "utf8"));
-    assert.ok(after.dynamo["deployment/current"], "the deploy still records its manifest");
-    assert.match(readFileSync(fake.log, "utf8"), /ecs update-service/);
-  } finally {
-    console.warn = warnLog;
-    process.env.PATH = priorPath;
-    if (priorKeep === undefined) delete process.env.QM_AWS_DB_SNAPSHOT_KEEP;
-    else process.env.QM_AWS_DB_SNAPSHOT_KEEP = priorKeep;
-    fake.restore();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("the snapshot wait tolerates transient describe failures and fails after three in a row", async () => {
-  const single = oneServiceConfig();
-  const transientDir = mkdtempSync(join(tmpdir(), "qm-aws-db-transient-"));
-  const transientDocker = join(transientDir, "docker");
-  writeFileSync(transientDocker, `#!/usr/bin/env node\nconsole.log("Digest: sha256:${"a".repeat(64)}");\n`);
-  chmodSync(transientDocker, 0o755);
-  const transient = statefulAws(transientDir, single, {}, { failSnapshotDescribes: 1 });
-  const priorPath = process.env.PATH;
-  process.env.PATH = `${transientDir}:${priorPath}`;
-  try {
-    await awsUp(single, transientDir, { yes: true });
-    assert.match(readFileSync(transient.log, "utf8"), /ecs update-service/);
-  } finally {
-    process.env.PATH = priorPath;
-    transient.restore();
-    rmSync(transientDir, { recursive: true, force: true });
-  }
-  const brokenDir = mkdtempSync(join(tmpdir(), "qm-aws-db-describe-broken-"));
-  const broken = statefulAws(brokenDir, single, {}, { failSnapshotDescribes: 10_000 });
-  try {
-    await assert.rejects(() => awsUp(single, brokenDir, { yes: true }), /TransientSnapshotDescribeFailure/);
-    assert.doesNotMatch(readFileSync(broken.log, "utf8"), /ecr get-login-password|ecs update-service|s3api put-object/);
-  } finally {
-    broken.restore();
-    rmSync(brokenDir, { recursive: true, force: true });
-  }
-});
-
-test("a no-op re-deploy deletes its unreferenced pre-deploy snapshot and records no manifest", async () => {
+test("a no-op re-deploy records no manifest", async () => {
   const dir = mkdtempSync(join(tmpdir(), "qm-aws-db-noop-"));
   const dockerBin = join(dir, "docker");
   writeFileSync(dockerBin, `#!/usr/bin/env node\nconsole.log("Digest: sha256:${"a".repeat(64)}");\n`);
@@ -1392,11 +1573,247 @@ test("a no-op re-deploy deletes its unreferenced pre-deploy snapshot and records
     await awsUp(single, dir, { yes: true });
     const second = JSON.parse(readFileSync(fake.state, "utf8"));
     assert.equal(second.dynamo["deployment/current"].manifestId.S, firstManifestId);
-    assert.deepEqual(
-      (second.rdsSnapshots as Array<{ DBSnapshotIdentifier: string }>).map((item) => item.DBSnapshotIdentifier),
-      [`acme-qm-core-predeploy-${firstManifestId}`],
-      "the no-op run's snapshot protects nothing and is deleted",
+  } finally {
+    process.env.PATH = priorPath;
+    fake.restore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AWS up coalesces a requested restart into one deployment even when the task is unchanged", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-aws-restart-"));
+  const dockerBin = join(dir, "docker");
+  writeFileSync(dockerBin, `#!/usr/bin/env node\nconsole.log("Digest: sha256:${"a".repeat(64)}");\n`);
+  chmodSync(dockerBin, 0o755);
+  const single = oneServiceConfig();
+  const fake = statefulAws(dir, single, {}, { blueGreenBakePolls: 3 });
+  const priorPath = process.env.PATH;
+  process.env.PATH = `${dir}:${priorPath}`;
+  try {
+    await awsUp(single, dir, { yes: true });
+    const first = JSON.parse(readFileSync(fake.state, "utf8"));
+    const firstId = first.dynamo["deployment/current"].manifestId.S;
+    const previous = JSON.parse(first.dynamo[`deployment/manifest/${firstId}`].manifest.S);
+    writeFileSync(fake.log, "");
+    await awsUp(single, dir, { dryRun: true, restart: ["core"] });
+    assert.doesNotMatch(readFileSync(fake.log, "utf8"), /ecs (?:register-task-definition|update-service)/);
+    writeFileSync(fake.log, "");
+    await awsUp(single, dir, { yes: true, restart: ["core"] });
+    const second = JSON.parse(readFileSync(fake.state, "utf8"));
+    const nextId = second.dynamo["deployment/current"].manifestId.S;
+    const next = JSON.parse(second.dynamo[`deployment/manifest/${nextId}`].manifest.S);
+    assert.notEqual(nextId, firstId);
+    assert.notEqual(next.tasks.core, previous.tasks.core);
+    assert.deepEqual(next.imageProvenance, previous.imageProvenance);
+    const calls = readFileSync(fake.log, "utf8");
+    assert.equal(calls.match(/ecs register-task-definition/g)?.length, 1);
+    assert.equal(calls.match(/ecs update-service/g)?.length, 1);
+    assert.ok((calls.match(/ecs list-service-deployments/g)?.length ?? 0) >= 4);
+    assert.ok(calls.lastIndexOf("ecs list-service-deployments") < calls.lastIndexOf("dynamodb transact-write-items"));
+    await assert.rejects(() => awsUp(single, dir, { yes: true, restart: ["missing"] }), /not selected/);
+    await assert.rejects(() => awsUp(single, dir, { buildOnly: true, restart: ["core"] }), /cannot be used/);
+  } finally {
+    process.env.PATH = priorPath;
+    fake.restore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("recorded background boot flags come from the manifest task and reject ambiguous settings", () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-background-boot-"));
+  const configured = oneServiceConfig();
+  const fake = statefulAws(dir, configured);
+  try {
+    assert.equal(awsBackgroundWorkBootState(configured), undefined);
+    const state = JSON.parse(readFileSync(fake.state, "utf8"));
+    const task = "arn:aws:ecs:us-west-2:123456789012:task-definition/acme-core:42";
+    state.dynamo = manifestItems([{ id: "recorded", tasks: { core: task } }], "recorded");
+    const manifest = JSON.parse(state.dynamo["deployment/manifest/recorded"].manifest.S);
+    const core: {
+      name: string;
+      environment: Array<{ name: string; value: string }>;
+      secrets: Array<{ name: string }>;
+    } = {
+      name: "core",
+      environment: [{ name: "BACKGROUND_WORK_ENABLED", value: "1" }],
+      secrets: [],
+    };
+    state.definitions[task] = { containerDefinitions: [core] };
+    const save = () => {
+      state.dynamo["deployment/manifest/recorded"].manifest.S = JSON.stringify(manifest);
+      writeFileSync(fake.state, JSON.stringify(state));
+    };
+    save();
+    assert.deepEqual(awsBackgroundWorkBootState(configured), { enabled: true });
+    assert.match(readFileSync(fake.log, "utf8"), /describe-task-definition --task-definition .*acme-core:42/);
+    core.environment[0]!.value = "0";
+    manifest.backgroundDeploymentId = "core:recorded";
+    core.environment.push({ name: "BACKGROUND_DEPLOYMENT_ID", value: "core:recorded" });
+    save();
+    assert.deepEqual(awsBackgroundWorkBootState(configured), { enabled: false, deploymentId: "core:recorded" });
+    core.environment[1]!.value = "wrong-identity";
+    save();
+    assert.throws(() => awsBackgroundWorkBootState(configured), /manifest background deployment identity/);
+    core.environment[1]!.value = "core:recorded";
+    for (const value of ["", "yes", "2"]) {
+      core.environment[0]!.value = value;
+      save();
+      assert.throws(() => awsBackgroundWorkBootState(configured), /explicit BACKGROUND_WORK_ENABLED/);
+    }
+    core.environment[0]!.value = "1";
+    core.environment.push({ ...core.environment[0]! });
+    save();
+    assert.throws(() => awsBackgroundWorkBootState(configured), /explicit BACKGROUND_WORK_ENABLED/);
+    core.environment.pop();
+    core.secrets.push({ name: "BACKGROUND_WORK_ENABLED" });
+    save();
+    assert.throws(() => awsBackgroundWorkBootState(configured), /supplied as secrets/);
+    core.secrets = [];
+    core.environment.shift();
+    save();
+    assert.throws(() => awsBackgroundWorkBootState(configured), /explicit BACKGROUND_WORK_ENABLED/);
+  } finally {
+    fake.restore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("background mode changes preserve task settings and reject secret-controlled modes", () => {
+  const task = {
+    family: "core",
+    taskDefinitionArn: "read-only",
+    status: "ACTIVE",
+    cpu: "1024",
+    volumes: [{ name: "scratch" }],
+    containerDefinitions: [
+      {
+        name: "core",
+        image: "pinned",
+        environment: [{ name: "OTHER", value: "kept" }],
+        secrets: [{ name: "TOKEN", valueFrom: "secret" }],
+      },
+      { name: "sidecar", image: "unchanged" },
+    ],
+  };
+  const changed = taskDefinitionForBackgroundWork(task, false);
+  assert.equal(changed.taskDefinitionArn, undefined);
+  assert.equal(changed.status, undefined);
+  assert.deepEqual(changed.volumes, task.volumes);
+  const containers = changed.containerDefinitions as typeof task.containerDefinitions;
+  assert.deepEqual(containers[1], task.containerDefinitions[1]);
+  assert.deepEqual(containers[0]!.secrets, task.containerDefinitions[0]!.secrets);
+  assert.deepEqual(containers[0]!.environment, [
+    { name: "OTHER", value: "kept" },
+    { name: "BACKGROUND_WORK_ENABLED", value: "0" },
+  ]);
+  assert.equal(task.containerDefinitions[0]!.environment!.length, 1);
+  assert.throws(
+    () =>
+      taskDefinitionForBackgroundWork(
+        { containerDefinitions: [{ name: "core", secrets: [{ name: "BACKGROUND_WORK_ENABLED" }] }] },
+        true,
+      ),
+    /supplied as a secret/,
+  );
+});
+
+test("background activation preserves candidate and manifest without another migration; demotion drains old tasks", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-background-"));
+  const dockerBin = join(dir, "docker");
+  writeFileSync(dockerBin, `#!/usr/bin/env node\nconsole.log("Digest: sha256:${"a".repeat(64)}");\n`);
+  chmodSync(dockerBin, 0o755);
+  const base = oneServiceConfig();
+  const single = { ...base, env: { ...base.env, core: { ...base.env.core, BACKGROUND_WORK_ENABLED: "false" } } };
+  const fake = statefulAws(dir, single, {}, { drainPolls: 6 });
+  const priorPath = process.env.PATH;
+  process.env.PATH = `${dir}:${priorPath}`;
+  try {
+    await awsUp(single, dir, { yes: true });
+    const readState = () => JSON.parse(readFileSync(fake.state, "utf8"));
+    const manifest = () => {
+      const state = readState();
+      return JSON.parse(
+        state.dynamo[`deployment/manifest/${state.dynamo["deployment/current"].manifestId.S}`].manifest.S,
+      );
+    };
+    const initial = manifest();
+    const candidate = {
+      contract: 1,
+      accountId: single.aws!.accountId,
+      region: single.aws!.region,
+      label: "verified",
+      images: { core: readState().definitions[initial.tasks.core].containerDefinitions[0].image },
+      imageProvenance: initial.imageProvenance,
+    };
+    const candidatePath = join(dir, "candidate.json");
+    writeFileSync(candidatePath, JSON.stringify(candidate));
+    writeFileSync(fake.log, "");
+    await awsSetBackgroundWork(single, dir, true, candidatePath);
+    assert.match(readFileSync(fake.log, "utf8"), /ecs register-task-definition/);
+    writeFileSync(fake.log, "");
+    await awsSetBackgroundWork(single, dir, false);
+    const disabled = manifest();
+    assert.notEqual(disabled.tasks.core, initial.tasks.core);
+    assert.deepEqual(disabled.imageProvenance, initial.imageProvenance);
+    assert.deepEqual(disabled.layer, initial.layer);
+    assert.equal(disabled.dbRestorePoint, initial.dbRestorePoint);
+    const disableCalls = readFileSync(fake.log, "utf8");
+    assert.ok(
+      (disableCalls.slice(disableCalls.indexOf("ecs update-service")).match(/ecs describe-services/g)?.length ?? 0) >=
+        6,
     );
+    const lostResponse = readState();
+    lostResponse.failNextUpdatesAfterMutation = 1;
+    writeFileSync(fake.state, JSON.stringify(lostResponse));
+    writeFileSync(fake.log, "");
+    await assert.rejects(() => awsSetBackgroundWork(single, dir, true, candidatePath), /UpdateServiceResponseLost/);
+    assert.equal(manifest().id, disabled.id);
+    const compensationCalls = readFileSync(fake.log, "utf8");
+    assert.ok(
+      (compensationCalls.slice(compensationCalls.lastIndexOf("ecs update-service")).match(/ecs describe-services/g)
+        ?.length ?? 0) >= 6,
+    );
+    writeFileSync(fake.log, "");
+    await awsSetBackgroundWork(single, dir, true, candidatePath);
+    const active = manifest();
+    assert.notEqual(active.tasks.core, disabled.tasks.core);
+    assert.deepEqual(active.imageProvenance, initial.imageProvenance);
+    assert.doesNotMatch(readFileSync(fake.log, "utf8"), /ecs run-task|rds |ecr /);
+    const core = readState().definitions[active.tasks.core].containerDefinitions[0];
+    assert.equal(core.image, candidate.images.core);
+    assert.equal(
+      core.environment.find((entry: { name: string }) => entry.name === "BACKGROUND_WORK_ENABLED").value,
+      "1",
+    );
+    writeFileSync(fake.log, "");
+    await awsSetBackgroundWork(single, dir, true, candidatePath);
+    assert.doesNotMatch(readFileSync(fake.log, "utf8"), /ecs update-service|ecs register-task-definition/);
+    candidate.images.core = candidate.images.core.replace(/sha256:.+$/, "sha256:" + "b".repeat(64));
+    writeFileSync(candidatePath, JSON.stringify(candidate));
+    await assert.rejects(() => awsSetBackgroundWork(single, dir, true, candidatePath), /expected release candidate/);
+    const faulted = readState();
+    faulted.failNextTransactions = 3;
+    writeFileSync(fake.state, JSON.stringify(faulted));
+    await assert.rejects(() => awsSetBackgroundWork(single, dir, false), /manifest write failed/);
+    assert.equal(manifest().id, active.id);
+    assert.equal(readState().services["acme-core"].taskDefinition, active.tasks.core);
+    const busy = readState();
+    busy.blockDisabledDrain = true;
+    writeFileSync(fake.state, JSON.stringify(busy));
+    const priorDeadline = process.env.QM_AWS_ROLLOUT_DEADLINE_MS;
+    process.env.QM_AWS_ROLLOUT_DEADLINE_MS = "1500";
+    try {
+      await assert.rejects(() => awsSetBackgroundWork(single, dir, false), /timed out/);
+      assert.equal(manifest().id, active.id);
+      assert.equal(readState().services["acme-core"].taskDefinition, active.tasks.core);
+    } finally {
+      if (priorDeadline === undefined) delete process.env.QM_AWS_ROLLOUT_DEADLINE_MS;
+      else process.env.QM_AWS_ROLLOUT_DEADLINE_MS = priorDeadline;
+    }
+    const drifted = readState();
+    drifted.services["acme-core"].desiredCount++;
+    writeFileSync(fake.state, JSON.stringify(drifted));
+    await assert.rejects(() => awsSetBackgroundWork(single, dir, false), /differs from the deployment manifest/);
   } finally {
     process.env.PATH = priorPath;
     fake.restore();
@@ -1410,7 +1827,7 @@ test("AWS up renews the deploy lease with a holder-conditioned update while it r
   writeFileSync(dockerBin, `#!/usr/bin/env node\nconsole.log("Digest: sha256:${"a".repeat(64)}");\n`);
   chmodSync(dockerBin, 0o755);
   const single = oneServiceConfig();
-  const fake = statefulAws(dir, single, {}, { snapshotCreatingPolls: 3 });
+  const fake = statefulAws(dir, single, {}, { transientFailedTaskPolls: 3 });
   const priorPath = process.env.PATH;
   const priorRenew = process.env.QM_AWS_LEASE_RENEW_MS;
   process.env.PATH = `${dir}:${priorPath}`;
@@ -1513,12 +1930,10 @@ test("every AWS mutation rejects the wrong caller account before side effects", 
 
 test("AWS deploy rejects required secret containers without an AWSCURRENT value before mutation", async () => {
   const dir = mkdtempSync(join(tmpdir(), "qm-aws-empty-secret-"));
-  const targetName = `acme-qm-port-${createHash("sha1").update("acme-qm:portal").digest("hex").slice(0, 6)}`;
-  const targetArn = `arn:aws:elasticloadbalancing:us-west-2:123456789012:targetgroup/${targetName}/1`;
   const fake = fakeAws(
     dir,
     `
-if (a.includes("ecs describe-services")) console.log(JSON.stringify({ services: ${JSON.stringify(Object.entries(config.aws!.services).map(([name, spec]) => ({ serviceName: spec.ecsService, loadBalancers: name === "portal" ? [{ targetGroupArn: targetArn }] : [] })))} }));
+if (a.includes("ecs describe-services")) console.log(JSON.stringify({ services: ${JSON.stringify(Object.entries(config.aws!.services).map(([name, spec]) => ({ serviceName: spec.ecsService, loadBalancers: name === "core" ? frontDoorAttachments({}) : [] })))} }));
 else if (a.includes("secretsmanager get-secret-value")) {
   console.error("ResourceNotFoundException: Secrets Manager can't find the specified secret value");
   process.exit(1);
@@ -1531,6 +1946,55 @@ console.log("");`,
     assert.match(calls, /secretsmanager get-secret-value/);
     assert.doesNotMatch(calls, /dynamodb put-item|ecr get-login-password|ecr describe-images|ecs update-service/);
   } finally {
+    fake.restore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AWS resolves optional secret ARNs without reading their plaintext values", () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-aws-optional-secret-metadata-"));
+  const fake = fakeAws(
+    dir,
+    `
+if (a.includes("secretsmanager get-secret-value")) {
+  if (a.includes("OPENROUTER_API_KEY")) {
+    console.error("AccessDeniedException");
+    process.exit(1);
+  }
+  console.log(JSON.stringify({ ARN: "arn:aws:secretsmanager:us-west-2:123456789012:secret:test-AbCdEf", SecretString: ${JSON.stringify(TEST_SECRET_VALUE)} }));
+} else console.log("");`,
+  );
+  try {
+    const arns = secretArns(oneServiceConfig());
+    assert.ok(arns.OPENROUTER_API_KEY);
+    const calls = readFileSync(fake.log, "utf8");
+    assert.match(calls, /secretsmanager describe-secret .*OPENROUTER_API_KEY/);
+    assert.doesNotMatch(calls, /secretsmanager get-secret-value .*OPENROUTER_API_KEY/);
+  } finally {
+    fake.restore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AWS omits optional secrets that are scheduled for deletion", () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-aws-optional-secret-deleting-"));
+  const fake = fakeAws(
+    dir,
+    `
+if (a.includes("secretsmanager get-secret-value")) console.log(JSON.stringify({ ARN: "arn:aws:secretsmanager:us-west-2:123456789012:secret:test-AbCdEf", SecretString: ${JSON.stringify(TEST_SECRET_VALUE)} }));
+else console.log("");`,
+  );
+  const prior = process.env.AWS_FAKE_SECRET_DELETED;
+  process.env.AWS_FAKE_SECRET_DELETED = "2026-08-03T22:01:01Z";
+  try {
+    const arns = secretArns(oneServiceConfig());
+    assert.equal(arns.OPENROUTER_API_KEY, undefined);
+    const calls = readFileSync(fake.log, "utf8");
+    assert.match(calls, /secretsmanager describe-secret .*OPENROUTER_API_KEY/);
+    assert.doesNotMatch(calls, /secretsmanager get-secret-value .*OPENROUTER_API_KEY/);
+  } finally {
+    if (prior === undefined) delete process.env.AWS_FAKE_SECRET_DELETED;
+    else process.env.AWS_FAKE_SECRET_DELETED = prior;
     fake.restore();
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1605,7 +2069,7 @@ else console.log("");`,
 test("AWS task definitions are digest-pinned and route only computed secrets", () => {
   const image = `123456789012.dkr.ecr.us-west-2.amazonaws.com/qm-core@sha256:${"a".repeat(64)}`;
   const task = renderTaskDefinition(config, "core", image);
-  assert.equal(task.runtimePlatform.cpuArchitecture, "ARM64");
+  assert.equal(task.runtimePlatform.cpuArchitecture, "X86_64");
   assert.equal(task.executionRoleArn, "arn:aws:iam::123456789012:role/acme-qm-task-execution");
   assert.equal(task.taskRoleArn, "arn:aws:iam::123456789012:role/acme-qm-core-task");
   const container = task.containerDefinitions[0]!;
@@ -1617,7 +2081,11 @@ test("AWS task definitions are digest-pinned and route only computed secrets", (
     "CORE_SIGNING_SECRET",
     "DATABASE_URL",
     "FLY_RESIDENT_ENV_ACME_API_KEY",
+    "OIDC_CLIENT_ID",
+    "OIDC_CLIENT_SECRET",
+    "PORTAL_EXPECTED_TEAM_ID",
     "PORTAL_IDENTITY_SECRET",
+    "PORTAL_SESSION_SECRET",
     "PUBLIC_API_URL",
     "SKILL_SIGNING_SECRET",
     "SPRITES_TOKEN",
@@ -1638,6 +2106,8 @@ test("AWS task architecture allows per-workload overrides", () => {
   };
   const coreImage = `123456789012.dkr.ecr.us-west-2.amazonaws.com/qm-core@sha256:${"a".repeat(64)}`;
   assert.equal(renderTaskDefinition(amd64Core, "core", coreImage).runtimePlatform.cpuArchitecture, "X86_64");
+  amd64Core.aws!.services.core!.architecture = "arm64";
+  assert.equal(renderTaskDefinition(amd64Core, "core", coreImage).runtimePlatform.cpuArchitecture, "ARM64");
 });
 
 test("AWS task parity ignores only ECS response defaults and catches live-only fields", () => {
@@ -1687,8 +2157,8 @@ test("AWS image transfer preserves the source manifest instead of pulling the ho
   ]);
 });
 
-test("AWS source builds honor the configured web-ui base build-arg and record git provenance", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "qm-aws-web-ui-build-"));
+test("AWS source builds honor configured build args and record git provenance", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-aws-build-args-"));
   const sourceDir = join(dir, "source");
   const dockerLog = join(dir, "docker.log");
   const dockerBin = join(dir, "docker");
@@ -1698,10 +2168,8 @@ test("AWS source builds honor the configured web-ui base build-arg and record gi
     `#!/usr/bin/env node\nrequire("node:fs").appendFileSync(${JSON.stringify(dockerLog)}, process.argv.slice(2).join(" ") + "\\n");\n`,
   );
   chmodSync(dockerBin, 0o755);
-  for (const service of ["core", "web-ui", "portal"]) {
-    mkdirSync(join(sourceDir, "deploy", service), { recursive: true });
-    writeFileSync(join(sourceDir, "deploy", service, "Dockerfile"), `FROM scratch\nLABEL service=${service}\n`);
-  }
+  mkdirSync(join(sourceDir, "deploy", "core"), { recursive: true });
+  writeFileSync(join(sourceDir, "deploy", "core", "Dockerfile"), "FROM scratch\nLABEL service=core\n");
   const git = (...args: string[]): string => {
     const result = spawnSync(
       "git",
@@ -1720,13 +2188,10 @@ test("AWS source builds honor the configured web-ui base build-arg and record gi
   process.env.PATH = `${dir}:${priorPath}`;
   const webUiConfig: QmConfig = {
     ...config,
-    services: ["core", "web-ui", "portal"],
     aws: {
       ...config.aws!,
       services: {
-        core: config.aws!.services.core!,
-        "web-ui": { ...config.aws!.services["web-ui"]!, architecture: "amd64", buildArgs: { WEB_UI_BASE: "/custom/" } },
-        portal: config.aws!.services.portal!,
+        core: { ...config.aws!.services.core!, architecture: "amd64", buildArgs: { WEB_UI_BASE: "/custom/" } },
       },
     },
   };
@@ -1735,21 +2200,19 @@ test("AWS source builds honor the configured web-ui base build-arg and record gi
     await awsUp(webUiConfig, dir, { yes: true, buildFrom: true, buildFromPath: sourceDir });
     const build = readFileSync(dockerLog, "utf8")
       .split("\n")
-      .find((line) => line.includes("buildx build") && line.includes("qm-web-ui"));
+      .find((line) => line.includes("buildx build") && line.includes("qm-core"));
     assert.match(build ?? "", /--platform linux\/amd64/);
     assert.match(build ?? "", /--provenance=false/);
     assert.match(build ?? "", /--build-arg WEB_UI_BASE=\/custom\//);
     const state = JSON.parse(readFileSync(fake.state, "utf8"));
     const manifestId = state.dynamo["deployment/current"].manifestId.S;
     const manifest = JSON.parse(state.dynamo[`deployment/manifest/${manifestId}`].manifest.S);
-    for (const service of ["core", "web-ui", "portal"]) {
-      assert.deepEqual(manifest.imageProvenance[service], {
-        kind: "source-build",
-        source: "checkout",
-        gitCommit: head,
-        dirty: true,
-      });
-    }
+    assert.deepEqual(manifest.imageProvenance.core, {
+      kind: "source-build",
+      source: "checkout",
+      gitCommit: head,
+      dirty: true,
+    });
     await assert.doesNotReject(() => awsCheckLive(webUiConfig, { report: false, configDir: dir }));
     const changedPrebuiltConfig: QmConfig = {
       ...webUiConfig,
@@ -1785,10 +2248,8 @@ test("AWS source builds honor a per-service dockerfile override and stamp GIT_SH
     `#!/usr/bin/env node\nrequire("node:fs").appendFileSync(${JSON.stringify(dockerLog)}, process.argv.slice(2).join(" ") + "\\n");\n`,
   );
   chmodSync(dockerBin, 0o755);
-  for (const service of ["core", "web-ui", "portal"]) {
-    mkdirSync(join(sourceDir, "deploy", service), { recursive: true });
-    writeFileSync(join(sourceDir, "deploy", service, "Dockerfile"), `FROM scratch\nLABEL service=${service}\n`);
-  }
+  mkdirSync(join(sourceDir, "deploy", "core"), { recursive: true });
+  writeFileSync(join(sourceDir, "deploy", "core", "Dockerfile"), "FROM scratch\nLABEL service=core\n");
   mkdirSync(join(sourceDir, "layered"), { recursive: true });
   writeFileSync(join(sourceDir, "layered", "core.Dockerfile"), "FROM scratch\nLABEL layered=core\n");
   const git = (...args: string[]): string => {
@@ -1806,14 +2267,9 @@ test("AWS source builds honor a per-service dockerfile override and stamp GIT_SH
   const head = git("rev-parse", "HEAD");
   const layeredConfig: QmConfig = {
     ...config,
-    services: ["core", "web-ui", "portal"],
     aws: {
       ...config.aws!,
-      services: {
-        core: { ...config.aws!.services.core!, dockerfile: "layered/core.Dockerfile" },
-        "web-ui": config.aws!.services["web-ui"]!,
-        portal: config.aws!.services.portal!,
-      },
+      services: { core: { ...config.aws!.services.core!, dockerfile: "layered/core.Dockerfile" } },
     },
   };
   const priorPath = process.env.PATH;
@@ -1830,16 +2286,9 @@ test("AWS source builds honor a per-service dockerfile override and stamp GIT_SH
       `core build uses the override: ${coreBuild}`,
     );
     assert.ok(coreBuild?.includes(`--build-arg GIT_SHA=${head}`), `core build stamps GIT_SHA: ${coreBuild}`);
-    const webUiBuild = builds.find((line) => line.includes("qm-web-ui"));
-    assert.ok(
-      webUiBuild?.includes(`-f ${join(sourceDir, "deploy", "web-ui", "Dockerfile")}`),
-      `web-ui build keeps the default: ${webUiBuild}`,
-    );
     const dirtySource = join(dir, "dirty-source");
-    for (const service of ["core", "web-ui", "portal"]) {
-      mkdirSync(join(dirtySource, "deploy", service), { recursive: true });
-      writeFileSync(join(dirtySource, "deploy", service, "Dockerfile"), `FROM scratch\nLABEL service=${service}\n`);
-    }
+    mkdirSync(join(dirtySource, "deploy", "core"), { recursive: true });
+    writeFileSync(join(dirtySource, "deploy", "core", "Dockerfile"), "FROM scratch\nLABEL service=core\n");
     mkdirSync(join(dirtySource, "layered"), { recursive: true });
     writeFileSync(join(dirtySource, "layered", "core.Dockerfile"), "FROM scratch\nLABEL layered=core\n");
     const dirtyGit = (...args: string[]): string => {
@@ -1971,7 +2420,14 @@ test("AWS renders third-party plugins as private ECS workloads with scoped secre
       ...config.aws!,
       services: {
         ...config.aws!.services,
-        linear: { ecrRepository: "qm-linear", ecsService: "acme-linear", cpu: 256, memory: 512, architecture: "amd64" },
+        linear: {
+          ecrRepository: "qm-linear",
+          ecsService: "acme-linear",
+          cpu: 256,
+          memory: 512,
+          architecture: "amd64",
+          assumeRoleArns: ["arn:aws:iam::111122223333:role/model-gateway"],
+        },
       },
     },
   };
@@ -1981,7 +2437,9 @@ test("AWS renders third-party plugins as private ECS workloads with scoped secre
     LINEAR_TOKEN: "arn:linear-token",
   });
   const container = task.containerDefinitions[0]!;
+  assert.equal(task.taskRoleArn, "arn:aws:iam::123456789012:role/acme-qm-linear-task");
   assert.equal(container.name, "linear");
+  assert.equal(container.stopTimeout, undefined);
   assert.deepEqual(
     Object.fromEntries(
       (container.environment as Array<{ name: string; value: string }>).map(({ name, value }) => [name, value]),
@@ -1997,6 +2455,37 @@ test("AWS renders third-party plugins as private ECS workloads with scoped secre
     { name: "CORE_SIGNING_SECRET", valueFrom: "arn:core-signing" },
     { name: "LINEAR_TOKEN", valueFrom: "arn:linear-token" },
   ]);
+});
+
+test("AWS coreless workloads receive no core endpoint or source-auth secret", () => {
+  const pluginConfig: QmConfig = {
+    ...config,
+    plugins: [{ name: "signer", image: "ghcr.io/acme/signer:1", coreAccess: false }],
+    aws: {
+      ...config.aws!,
+      services: {
+        ...config.aws!.services,
+        signer: {
+          ecrRepository: "qm-signer",
+          ecsService: "acme-signer",
+          cpu: 256,
+          memory: 512,
+          architecture: "arm64",
+        },
+      },
+    },
+  };
+  const image = `123456789012.dkr.ecr.us-west-2.amazonaws.com/qm-signer@sha256:${"c".repeat(64)}`;
+  const task = renderTaskDefinition(pluginConfig, "signer", image, {
+    CORE_SIGNING_SECRET: "arn:core-signing",
+  });
+  const container = task.containerDefinitions[0]!;
+  const environment = Object.fromEntries(
+    (container.environment as Array<{ name: string; value: string }>).map(({ name, value }) => [name, value]),
+  );
+  assert.equal(environment.CORE_API_URL, undefined);
+  assert.equal(environment.CORE_ORG_ID, "acme");
+  assert.deepEqual(container.secrets, []);
 });
 
 test("AWS fixes third-party plugin PORT to its ECS port mapping", () => {
@@ -2106,7 +2595,7 @@ if [ "$1 $2" = "dynamodb get-item" ]; then
   exit 0
 fi
 if [ "$1 $2" = "ecs describe-services" ]; then
-  printf '%s\\n' '{"services":[{"serviceName":"acme-core","desiredCount":0,"runningCount":0,"tags":[{"key":"Deployment","value":"acme"},{"key":"ManagedBy","value":"terraform"}]},{"serviceName":"acme-web-ui","desiredCount":0,"runningCount":0,"tags":[{"key":"Deployment","value":"acme"},{"key":"ManagedBy","value":"terraform"}]},{"serviceName":"acme-admin","desiredCount":0,"runningCount":0,"tags":[{"key":"Deployment","value":"acme"},{"key":"ManagedBy","value":"terraform"}]},{"serviceName":"acme-portal","desiredCount":0,"runningCount":0,"tags":[{"key":"Deployment","value":"acme"},{"key":"ManagedBy","value":"terraform"}]}],"failures":[]}'
+  printf '%s\\n' '{"services":[{"serviceName":"acme-core","desiredCount":0,"runningCount":0,"tags":[{"key":"Deployment","value":"acme"},{"key":"ManagedBy","value":"terraform"}]},{"serviceName":"acme-web-ui","desiredCount":0,"runningCount":0,"tags":[{"key":"Deployment","value":"acme"},{"key":"ManagedBy","value":"terraform"}]},{"serviceName":"acme-portal","desiredCount":0,"runningCount":0,"tags":[{"key":"Deployment","value":"acme"},{"key":"ManagedBy","value":"terraform"}]}],"failures":[]}'
   exit 0
 fi
 for arg in "$@"; do
@@ -2154,6 +2643,45 @@ test("AWS secret upload rejects active services when no deployment manifest exis
     const calls = readFileSync(fake.log, "utf8");
     assert.match(calls, /ecs describe-services/);
     assert.doesNotMatch(calls, /secretsmanager put-secret-value/);
+  } finally {
+    fake.restore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AWS secret rotation rejects architecture changes before uploading or restarting", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-aws-secret-architecture-"));
+  const secretsConfig: QmConfig = { ...structuredClone(oneServiceConfig()), env: {} };
+  const operator = computedSecrets(secretsConfig).filter(
+    (secret) => secret.managedBy === "operator" && secret.required,
+  );
+  writeFileSync(join(dir, ".env"), operator.map((secret) => `${secret.name}=${TEST_SECRET_VALUE}`).join("\n"));
+  const fake = statefulAws(dir, secretsConfig);
+  const state = JSON.parse(readFileSync(fake.state, "utf8"));
+  const taskArn = state.services["acme-core"].taskDefinition;
+  const image = `123456789012.dkr.ecr.us-west-2.amazonaws.com/qm-core@sha256:${"a".repeat(64)}`;
+  state.definitions[taskArn] = renderTaskDefinition(secretsConfig, "core", image);
+  state.definitions[taskArn].runtimePlatform.cpuArchitecture = "ARM64";
+  state.dynamo = manifestItems([{ id: "current", imageLabel: "release", tasks: { core: taskArn } }], "current");
+  writeFileSync(fake.state, JSON.stringify(state));
+  try {
+    for (const architecture of [undefined, "amd64"] as const) {
+      secretsConfig.aws!.services.core!.architecture = architecture;
+      await assert.rejects(
+        () => awsSecretsPush(secretsConfig, dir),
+        /core uses ARM64 but its configuration selects X86_64/,
+      );
+      assert.doesNotMatch(
+        readFileSync(fake.log, "utf8"),
+        /secretsmanager put-secret-value|ecs (?:register-task-definition|update-service)/,
+      );
+    }
+    secretsConfig.aws!.services.core!.architecture = "arm64";
+    await awsSecretsPush(secretsConfig, dir);
+    const rotated = JSON.parse(readFileSync(fake.state, "utf8"));
+    const task = rotated.definitions[rotated.services["acme-core"].taskDefinition];
+    assert.equal(task.runtimePlatform.cpuArchitecture, "ARM64");
+    assert.equal(task.containerDefinitions[0].image, image);
   } finally {
     fake.restore();
     rmSync(dir, { recursive: true, force: true });
@@ -2246,7 +2774,10 @@ test("AWS secret upload registers and records a task revision for a newly suppli
     required.map((secret) => [secret.name, "arn:aws:secretsmanager:us-west-2:123456789012:secret:test-AbCdEf"]),
   );
   state.definitions[oldTask] = renderTaskDefinition(secretsConfig, "core", image, arns);
-  state.dynamo = manifestItems([{ id: "current", imageLabel: "release", tasks: { core: oldTask } }], "current");
+  state.dynamo = manifestItems(
+    [{ id: "current", imageLabel: "release", tasks: { core: oldTask }, counts: { core: 0 } }],
+    "current",
+  );
   writeFileSync(fake.state, JSON.stringify(state));
   try {
     await awsSecretsPush(secretsConfig, dir);
@@ -2259,6 +2790,7 @@ test("AWS secret upload registers and records a task revision for a newly suppli
     assert.notEqual(currentId, "current");
     const manifest = JSON.parse(after.dynamo[`deployment/manifest/${currentId}`].manifest.S);
     assert.notEqual(manifest.tasks.core, oldTask);
+    assert.deepEqual(manifest.counts, { core: 0 });
     const names = after.definitions[manifest.tasks.core].containerDefinitions[0].secrets.map(
       (secret: { name: string }) => secret.name,
     );
@@ -2283,12 +2815,14 @@ test("AWS optional-secret activation restores prior tasks when a later service r
   const state = JSON.parse(readFileSync(fake.state, "utf8"));
   const oldTasks = {
     core: state.services["acme-core"].taskDefinition,
-    "web-ui": state.services["acme-web-ui"].taskDefinition,
+    linear: state.services["acme-linear"].taskDefinition,
   };
   const arns = Object.fromEntries(
-    required.map((secret) => [secret.name, "arn:aws:secretsmanager:us-west-2:123456789012:secret:test-AbCdEf"]),
+    required
+      .map((secret) => secret.name)
+      .map((name) => [name, "arn:aws:secretsmanager:us-west-2:123456789012:secret:test-AbCdEf"]),
   );
-  for (const workload of ["core", "web-ui"] as const) {
+  for (const workload of ["core", "linear"] as const) {
     const repository = secretsConfig.aws!.services[workload]!.ecrRepository;
     const image = `123456789012.dkr.ecr.us-west-2.amazonaws.com/${repository}@sha256:${"a".repeat(64)}`;
     state.definitions[oldTasks[workload]] = renderTaskDefinition(secretsConfig, workload, image, arns);
@@ -2298,7 +2832,7 @@ test("AWS optional-secret activation restores prior tasks when a later service r
   try {
     await assert.rejects(
       () => awsSecretsPush(secretsConfig, dir),
-      /did not identify the replacement deployment for web-ui/,
+      /did not identify the replacement deployment for linear/,
     );
     const after = JSON.parse(readFileSync(fake.state, "utf8"));
     assert.equal(after.services["acme-core"].taskDefinition, oldTasks.core);
@@ -2309,7 +2843,7 @@ test("AWS optional-secret activation restores prior tasks when a later service r
     assert.ok(updates.some((line) => line.includes("--service acme-core") && !line.includes(oldTasks.core)));
     assert.ok(updates.some((line) => line.includes("--service acme-core") && line.includes(oldTasks.core)));
     assert.ok(
-      updates.some((line) => line.includes("--service acme-web-ui") && line.includes("--force-new-deployment")),
+      updates.some((line) => line.includes("--service acme-linear") && line.includes("--force-new-deployment")),
     );
   } finally {
     fake.restore();
@@ -2344,10 +2878,582 @@ const oneServiceConfig = (name = "core"): QmConfig => ({
   aws: { ...config.aws!, services: { [name]: config.aws!.services[name] ?? config.aws!.services.core! } },
 });
 
+test("AWS migration runs the exact candidate core image inside the service VPC", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-aws-candidate-migrate-"));
+  const candidatePath = join(dir, "candidate.json");
+  const image = `123456789012.dkr.ecr.us-west-2.amazonaws.com/qm-core@sha256:${"a".repeat(64)}`;
+  writeFileSync(
+    candidatePath,
+    JSON.stringify({
+      contract: 1,
+      accountId: "123456789012",
+      region: "us-west-2",
+      label: "candidate-deadbeef",
+      images: { core: image },
+      imageProvenance: { core: { kind: "source-build", source: "checkout" } },
+      architectures: { core: "amd64" },
+    }),
+  );
+  const single = oneServiceConfig();
+  const fake = statefulAws(dir, single);
+  try {
+    await awsMigrateCandidate(single, dir, candidatePath);
+    const calls = readFileSync(fake.log, "utf8");
+    assert.match(calls, /ecs run-task .*--launch-type FARGATE/);
+    assert.match(calls, /subnet-a/);
+    assert.match(calls, /src\/migrate-main\.ts/);
+    assert.match(calls, /ecs deregister-task-definition/);
+    assert.ok(calls.indexOf("dynamodb put-item") < calls.indexOf("ecs run-task"));
+    assert.ok(calls.indexOf("rds describe-db-instances") < calls.indexOf("ecs run-task"));
+    assert.ok(calls.indexOf("ecs describe-tasks") < calls.indexOf("dynamodb delete-item"));
+    const state = JSON.parse(readFileSync(fake.state, "utf8"));
+    const registered = Object.values(state.definitions) as Array<{
+      containerDefinitions: Array<{ image: string; healthCheck?: unknown }>;
+    }>;
+    assert.equal(registered.at(-1)?.containerDefinitions[0]?.image, image);
+    assert.equal(registered.at(-1)?.containerDefinitions[0]?.healthCheck, undefined);
+  } finally {
+    fake.restore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AWS migration polls a long-running task to its deadline without stopping it", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-aws-candidate-migrate-wait-"));
+  const candidatePath = join(dir, "candidate.json");
+  writeFileSync(
+    candidatePath,
+    JSON.stringify({
+      contract: 1,
+      accountId: "123456789012",
+      region: "us-west-2",
+      label: "candidate-deadbeef",
+      images: { core: `123456789012.dkr.ecr.us-west-2.amazonaws.com/qm-core@sha256:${"a".repeat(64)}` },
+      imageProvenance: { core: { kind: "source-build", source: "checkout" } },
+      architectures: { core: "amd64" },
+    }),
+  );
+  const single = oneServiceConfig();
+  const fake = statefulAws(dir, single);
+  const setState = (patch: Record<string, unknown>): void => {
+    writeFileSync(fake.state, JSON.stringify({ ...JSON.parse(readFileSync(fake.state, "utf8")), ...patch }));
+    writeFileSync(fake.log, "");
+  };
+  const priorDeadline = process.env.QM_AWS_ROLLOUT_DEADLINE_MS;
+  try {
+    setState({ missingPolls: 2, runningPolls: 3 });
+    await awsMigrateCandidate(single, dir, candidatePath);
+    assert.equal(readFileSync(fake.log, "utf8").match(/ecs describe-tasks/g)?.length, 6);
+
+    setState({ runningPolls: 1e9 });
+    process.env.QM_AWS_ROLLOUT_DEADLINE_MS = "50";
+    await assert.rejects(
+      () => awsMigrateCandidate(single, dir, candidatePath),
+      /task\/canary is still RUNNING and was left running/,
+    );
+    let calls = readFileSync(fake.log, "utf8");
+    assert.doesNotMatch(calls, /ecs stop-task/);
+    assert.match(calls, /ecs deregister-task-definition/);
+    assert.match(calls, /dynamodb delete-item/);
+
+    setState({ runningPolls: 0, missingPolls: 1e9 });
+    await assert.rejects(
+      () => awsMigrateCandidate(single, dir, candidatePath),
+      /ECS still does not list arn:aws:ecs:us-west-2:123456789012:task\/canary/,
+    );
+
+    setState({ missingPolls: 1, failureReason: "ACCESS_DENIED" });
+    await assert.rejects(
+      () => awsMigrateCandidate(single, dir, candidatePath),
+      /migration task arn:aws:ecs:us-west-2:123456789012:task\/canary failed \(ACCESS_DENIED\)/,
+    );
+    calls = readFileSync(fake.log, "utf8");
+    assert.equal(calls.match(/ecs describe-tasks/g)?.length, 1);
+    assert.match(calls, /dynamodb delete-item/);
+  } finally {
+    if (priorDeadline === undefined) delete process.env.QM_AWS_ROLLOUT_DEADLINE_MS;
+    else process.env.QM_AWS_ROLLOUT_DEADLINE_MS = priorDeadline;
+    fake.restore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AWS builds one immutable candidate manifest and deploys its exact digest without rebuilding", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-aws-candidate-"));
+  const candidatePath = join(dir, "candidate.json");
+  const dockerLog = join(dir, "docker.log");
+  const dockerBin = join(dir, "docker");
+  writeFileSync(dockerLog, "");
+  writeFileSync(
+    dockerBin,
+    `#!/usr/bin/env node\nrequire("node:fs").appendFileSync(${JSON.stringify(dockerLog)}, process.argv.slice(2).join(" ") + "\\n");\n`,
+  );
+  chmodSync(dockerBin, 0o755);
+  const single = oneServiceConfig();
+  const fake = statefulAws(dir, single);
+  const priorPath = process.env.PATH;
+  process.env.PATH = `${dir}:${priorPath}`;
+  try {
+    await awsUp(single, dir, {
+      buildOnly: true,
+      buildFrom: true,
+      imageLabel: "candidate-deadbeef",
+      candidateOut: candidatePath,
+    });
+    const candidate = JSON.parse(readFileSync(candidatePath, "utf8"));
+    assert.equal(candidate.contract, 1);
+    assert.equal(candidate.accountId, "123456789012");
+    assert.equal(candidate.region, "us-west-2");
+    assert.equal(candidate.label, "candidate-deadbeef");
+    assert.equal(
+      candidate.images.core,
+      `123456789012.dkr.ecr.us-west-2.amazonaws.com/qm-core@sha256:${"a".repeat(64)}`,
+    );
+    assert.equal(candidate.imageProvenance.core.kind, "source-build");
+    assert.equal(candidate.imageProvenance.core.source, "checkout");
+    assert.deepEqual(candidate.architectures, { core: "amd64" });
+    assert.match(readFileSync(dockerLog, "utf8"), /buildx build .*candidate-deadbeef/);
+    assert.doesNotMatch(readFileSync(fake.log, "utf8"), /dynamodb|ecs |secretsmanager/);
+
+    writeFileSync(dockerLog, "");
+    writeFileSync(fake.log, "");
+    await awsUp(single, dir, { yes: true, candidate: candidatePath });
+    const deployCalls = readFileSync(fake.log, "utf8");
+    assert.doesNotMatch(deployCalls, /ecr put-image|ecr batch-delete-image|ecr initiate-layer-upload/);
+    assert.match(deployCalls, /ecs run-task .*src\/migrate-main\.ts/);
+    assert.ok(deployCalls.indexOf("rds describe-db-instances") < deployCalls.indexOf("ecs run-task"));
+    assert.ok(deployCalls.indexOf("ecs run-task") < deployCalls.indexOf("ecs update-service"));
+    assert.doesNotMatch(deployCalls, /rds (?:create|describe|delete)-db-snapshot/);
+    assert.doesNotMatch(deployCalls, /ecr get-login-password|ecr describe-images|imageTag=qm-staging/);
+    assert.equal(readFileSync(dockerLog, "utf8"), "");
+    const state = JSON.parse(readFileSync(fake.state, "utf8"));
+    const current = state.dynamo["deployment/current"].manifestId.S;
+    const deployed = JSON.parse(state.dynamo[`deployment/manifest/${current}`].manifest.S);
+    assert.equal(state.definitions[deployed.tasks.core].containerDefinitions[0].image, candidate.images.core);
+    assert.equal(deployCalls.match(/ecs register-task-definition/g)?.length, 1);
+    assert.doesNotMatch(deployCalls, /ecs deregister-task-definition/);
+    assert.ok(deployCalls.includes(`--task-definition ${deployed.tasks.core} --launch-type FARGATE`));
+    assert.ok(state.definitions[deployed.tasks.core].containerDefinitions[0].healthCheck);
+    writeFileSync(fake.log, "");
+    await awsUp(single, dir, { yes: true, candidate: candidatePath });
+    const repeatCalls = readFileSync(fake.log, "utf8");
+    assert.doesNotMatch(repeatCalls, /ecs (?:register-task-definition|deregister-task-definition|update-service)/);
+    assert.ok(repeatCalls.includes(`--task-definition ${deployed.tasks.core} --launch-type FARGATE`));
+    assert.ok(Number.isFinite(Date.parse(deployed.dbRestorePoint)));
+  } finally {
+    process.env.PATH = priorPath;
+    fake.restore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AWS candidate builds honor their concurrency bound and join failures before publishing", async () => {
+  for (const mode of ["serial", "parallel", "failure"]) {
+    const dir = mkdtempSync(join(tmpdir(), "qm-aws-build-parallel-"));
+    const candidatePath = join(dir, "candidate.json");
+    const events = join(dir, "events");
+    writeFileSync(events, "");
+    const built = { ...twoServiceConfig(), plugins: [{ name: "linear" }] };
+    mkdirSync(join(dir, "plugins", "linear"), { recursive: true });
+    writeFileSync(join(dir, "plugins", "linear", "Dockerfile"), "FROM scratch\n");
+    const fake = statefulAws(dir, built);
+    const docker = join(dir, "docker");
+    writeFileSync(
+      docker,
+      `#!${process.execPath}
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+if (args[0] === "login" || args[1] === "inspect") process.exit(0);
+const name = args[args.indexOf("-t") + 1].split("/").at(-1).split(":")[0].slice(3);
+const dir = ${JSON.stringify(dir)};
+const events = ${JSON.stringify(events)};
+const mode = ${JSON.stringify(mode)};
+const log = (event) => fs.appendFileSync(events, event + ":" + name + "\\n");
+log("start");
+fs.writeFileSync(path.join(dir, "started-" + name), "");
+(async () => {
+  if (mode !== "serial" && ["core", "linear"].includes(name)) {
+    const deadline = Date.now() + 10000;
+    while (!["core", "linear"].every((peer) => fs.existsSync(path.join(dir, "started-" + peer)))) {
+      if (Date.now() > deadline) process.exit(9);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+  if (mode === "failure" && name === "core") { log("fail"); process.exit(7); }
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  log("end");
+})();
+`,
+    );
+    chmodSync(docker, 0o755);
+    const priorPath = process.env.PATH;
+    process.env.PATH = `${dir}:${priorPath}`;
+    try {
+      const provider = hostingProvider("aws");
+      const context = {
+        config: built,
+        configDir: dir,
+        configPath: join(dir, "qm.config.json"),
+        sandboxDir: dir,
+        target: "aws" as const,
+      };
+      const options = provider.upOptions(
+        context,
+        {
+          "build-only": true,
+          "build-from": true,
+          ...(mode === "serial" ? {} : { "build-concurrency": "2" }),
+          "image-label": "parallel-candidate",
+          "candidate-out": candidatePath,
+        },
+        false,
+      );
+      const result = provider.createBackend(context).up(options);
+      if (mode === "failure") {
+        await assert.rejects(result, /docker exited with 7/);
+        assert.equal(existsSync(candidatePath), false);
+      } else {
+        await result;
+        const candidate = JSON.parse(readFileSync(candidatePath, "utf8"));
+        assert.deepEqual(Object.keys(candidate.images).sort(), ["core", "linear"]);
+        assert.deepEqual(Object.keys(candidate.imageProvenance).sort(), ["core", "linear"]);
+        assert.ok(Object.values(candidate.images).every((image) => /@sha256:[a-f0-9]{64}$/.test(String(image))));
+      }
+      const lines = readFileSync(events, "utf8").trim().split("\n");
+      let active = 0;
+      let peak = 0;
+      for (const line of lines) {
+        active += line.startsWith("start:") ? 1 : -1;
+        peak = Math.max(peak, active);
+      }
+      assert.equal(active, 0);
+      assert.equal(peak, mode === "serial" ? 1 : 2);
+      if (mode === "failure") {
+        assert.ok(lines.includes("end:linear"));
+        assert.equal(lines.filter((line) => line.startsWith("start:")).length, 2);
+      }
+      assert.doesNotMatch(readFileSync(fake.log, "utf8"), /dynamodb|ecs |secretsmanager/);
+    } finally {
+      process.env.PATH = priorPath;
+      fake.restore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("AWS source builds reuse a per-repository registry cache when the builder can export one", async () => {
+  for (const driver of ["", "docker", "docker-container"]) {
+    const dir = mkdtempSync(join(tmpdir(), "qm-aws-build-cache-"));
+    const candidatePath = join(dir, "candidate.json");
+    const calls = join(dir, "docker-calls");
+    const fake = statefulAws(dir, config);
+    const docker = join(dir, "docker");
+    writeFileSync(
+      docker,
+      `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args[1] === "inspect") console.log("Name:   default\\nDriver: ${driver}\\n");
+else if (args[0] !== "login") require("node:fs").appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args) + "\\n");
+`,
+    );
+    chmodSync(docker, 0o755);
+    const priorPath = process.env.PATH;
+    process.env.PATH = `${dir}:${priorPath}`;
+    try {
+      await awsUp(config, dir, {
+        buildOnly: true,
+        buildFrom: true,
+        imageLabel: "cached-candidate",
+        candidateOut: candidatePath,
+      });
+      const builds = readFileSync(calls, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as string[]);
+      assert.equal(builds.length, runnableServices(config.services).length);
+      for (const args of builds) {
+        const tagged = args[args.indexOf("-t") + 1]!;
+        const ref = `${tagged.slice(0, tagged.lastIndexOf(":"))}:buildcache-${args[args.indexOf("--platform") + 1]!.split("/")[1]}`;
+        if (driver !== "docker-container") assert.ok(!args.includes("--cache-from") && !args.includes("--cache-to"));
+        else {
+          assert.equal(args[args.indexOf("--cache-from") + 1], `type=registry,ref=${ref}`);
+          assert.equal(
+            args[args.indexOf("--cache-to") + 1],
+            `type=registry,ref=${ref},mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true`,
+          );
+        }
+      }
+    } finally {
+      process.env.PATH = priorPath;
+      fake.restore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("cancelling candidate builds terminates and joins every Docker child without a manifest", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-aws-build-cancel-"));
+  const candidatePath = join(dir, "candidate.json");
+  const built = { ...twoServiceConfig(), plugins: [{ name: "linear" }] };
+  mkdirSync(join(dir, "plugins", "linear"), { recursive: true });
+  writeFileSync(join(dir, "plugins", "linear", "Dockerfile"), "FROM scratch\n");
+  const fake = statefulAws(dir, built);
+  const docker = join(dir, "docker");
+  writeFileSync(
+    docker,
+    `#!${process.execPath}
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+if (args[0] === "login" || args[1] === "inspect") process.exit(0);
+const name = args[args.indexOf("-t") + 1].split("/").at(-1).split(":")[0].slice(3);
+const dir = ${JSON.stringify(dir)};
+if (name === "core") process.on("SIGTERM", () => {});
+if (name === "linear") {
+  const plugin = 'process.on("SIGTERM", () => {}); require("node:fs").writeFileSync(' + JSON.stringify(path.join(dir, "pid-linear-plugin")) + ', String(process.pid)); setTimeout(() => {}, 20000);';
+  require("node:child_process").spawn(process.execPath, ["-e", plugin], { stdio: "inherit" });
+}
+fs.writeFileSync(path.join(dir, "pid-" + name), String(process.pid));
+setTimeout(() => fs.writeFileSync(path.join(dir, "completed-" + name), ""), 20000);
+`,
+  );
+  chmodSync(docker, 0o755);
+  const moduleUrl = new URL("../src/backends/aws.ts", import.meta.url).href;
+  const code = `const { awsUp } = await import(${JSON.stringify(moduleUrl)}); await awsUp(${JSON.stringify(built)}, ${JSON.stringify(dir)}, ${JSON.stringify({ buildOnly: true, buildFrom: true, buildConcurrency: 2, imageLabel: "cancelled-candidate", candidateOut: candidatePath })});`;
+  const parent = spawn(process.execPath, ["--input-type=module", "-e", code], {
+    env: { ...process.env, PATH: `${dir}:${process.env.PATH}` },
+    stdio: "ignore",
+  });
+  const exited = new Promise<number | null>((resolve, reject) => {
+    parent.once("error", reject);
+    parent.once("exit", resolve);
+  });
+  try {
+    const deadline = Date.now() + 10000;
+    while (!["core", "linear", "linear-plugin"].every((name) => existsSync(join(dir, "pid-" + name)))) {
+      assert.ok(Date.now() < deadline, "Docker children and nested buildx plugin must start");
+      assert.equal(parent.exitCode, null);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    parent.kill("SIGTERM");
+    assert.notEqual(await exited, 0);
+    assert.equal(existsSync(candidatePath), false);
+    for (const name of ["core", "linear", "linear-plugin"]) {
+      const pid = Number(readFileSync(join(dir, "pid-" + name), "utf8"));
+      assert.throws(() => process.kill(pid, 0), /ESRCH/);
+      assert.equal(existsSync(join(dir, "completed-" + name)), false);
+    }
+    assert.doesNotMatch(readFileSync(fake.log, "utf8"), /dynamodb|ecs |secretsmanager/);
+  } finally {
+    parent.kill("SIGKILL");
+    for (const name of ["core", "linear", "linear-plugin"]) {
+      const path = join(dir, "pid-" + name);
+      if (existsSync(path)) {
+        try {
+          process.kill(Number(readFileSync(path, "utf8")), "SIGKILL");
+        } catch {
+          void 0;
+        }
+      }
+    }
+    fake.restore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AWS rejects invalid or misplaced candidate build concurrency before mutation", async () => {
+  for (const value of [0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    await assert.rejects(awsUp(config, ".", { buildOnly: true, buildConcurrency: value }), /positive integer/);
+  }
+  await assert.rejects(awsUp(config, ".", { buildConcurrency: 2 }), /requires --build-only/);
+  const shared = structuredClone(twoServiceConfig());
+  shared.aws!.services.linear!.ecrRepository = shared.aws!.services.core!.ecrRepository;
+  await assert.rejects(awsUp(shared, ".", { buildOnly: true, buildConcurrency: 2 }), /distinct ECR repositories/);
+});
+
+test("AWS candidate deploy fails closed on account, repository, or missing-workload drift", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-aws-candidate-invalid-"));
+  const candidatePath = join(dir, "candidate.json");
+  const base = {
+    contract: 1,
+    accountId: "123456789012",
+    region: "us-west-2",
+    label: "candidate-deadbeef",
+    images: {
+      core: `123456789012.dkr.ecr.us-west-2.amazonaws.com/qm-core@sha256:${"a".repeat(64)}`,
+    },
+    imageProvenance: { core: { kind: "source-build", source: "checkout" } },
+    architectures: { core: "amd64" },
+  };
+  const fake = fakeAws(dir, "");
+  try {
+    writeFileSync(candidatePath, JSON.stringify({ ...base, accountId: "999999999999" }));
+    await assert.rejects(
+      () => awsUp(oneServiceConfig(), dir, { dryRun: true, candidate: candidatePath }),
+      /invalid contract/,
+    );
+    writeFileSync(
+      candidatePath,
+      JSON.stringify({
+        ...base,
+        images: { core: `123456789012.dkr.ecr.us-west-2.amazonaws.com/other@sha256:${"a".repeat(64)}` },
+      }),
+    );
+    await assert.rejects(
+      () => awsUp(oneServiceConfig(), dir, { dryRun: true, candidate: candidatePath }),
+      /invalid core image/,
+    );
+    writeFileSync(candidatePath, JSON.stringify({ ...base, images: {}, imageProvenance: {}, architectures: {} }));
+    await assert.rejects(
+      () => awsUp(oneServiceConfig(), dir, { dryRun: true, candidate: candidatePath }),
+      /does not contain core/,
+    );
+  } finally {
+    fake.restore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AWS candidate consumption rejects unknown or mismatched source image architectures before AWS access", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-aws-candidate-architecture-"));
+  const candidatePath = join(dir, "candidate.json");
+  const single = structuredClone(oneServiceConfig());
+  const candidate = {
+    contract: 1,
+    accountId: "123456789012",
+    region: "us-west-2",
+    label: "legacy-arm64",
+    images: { core: `123456789012.dkr.ecr.us-west-2.amazonaws.com/qm-core@sha256:${"a".repeat(64)}` },
+    imageProvenance: { core: { kind: "source-build", source: "checkout" } },
+  };
+  const fake = statefulAws(dir, single);
+  try {
+    for (const architectures of [
+      undefined,
+      null,
+      [],
+      "amd64",
+      {},
+      { core: "arm64" },
+      { core: "invalid" },
+      { core: "amd64", unknown: "amd64" },
+    ]) {
+      writeFileSync(candidatePath, JSON.stringify({ ...candidate, architectures }));
+      await assert.rejects(
+        () => awsUp(single, dir, { yes: true, candidate: candidatePath }),
+        /architecture|invalid contract/,
+      );
+      await assert.rejects(() => awsMigrateCandidate(single, dir, candidatePath), /architecture|invalid contract/);
+      assert.equal(readFileSync(fake.log, "utf8"), "");
+    }
+    single.aws!.services.core!.architecture = "arm64";
+    writeFileSync(candidatePath, JSON.stringify(candidate));
+    await awsMigrateCandidate(single, dir, candidatePath);
+    const state = JSON.parse(readFileSync(fake.state, "utf8"));
+    const registered = Object.values(state.definitions) as Array<{
+      runtimePlatform?: { cpuArchitecture?: string };
+      containerDefinitions: Array<{ image: string }>;
+    }>;
+    assert.equal(registered.at(-1)?.runtimePlatform?.cpuArchitecture, "ARM64");
+    assert.equal(registered.at(-1)?.containerDefinitions[0]?.image, candidate.images.core);
+    delete single.aws!.services.core!.architecture;
+    writeFileSync(
+      candidatePath,
+      JSON.stringify({ ...candidate, imageProvenance: { core: { kind: "configured", source: manifestRef("core") } } }),
+    );
+    await awsMigrateCandidate(single, dir, candidatePath);
+    const configured = JSON.parse(readFileSync(fake.state, "utf8"));
+    const configuredTasks = Object.values(configured.definitions) as Array<{
+      runtimePlatform?: { cpuArchitecture?: string };
+    }>;
+    assert.equal(configuredTasks.at(-1)?.runtimePlatform?.cpuArchitecture, "X86_64");
+  } finally {
+    fake.restore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AWS migration failure deregisters the candidate task and releases the deploy lease", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-aws-candidate-migrate-failure-"));
+  const candidatePath = join(dir, "candidate.json");
+  writeFileSync(
+    candidatePath,
+    JSON.stringify({
+      contract: 1,
+      accountId: "123456789012",
+      region: "us-west-2",
+      label: "candidate-deadbeef",
+      images: {
+        core: `123456789012.dkr.ecr.us-west-2.amazonaws.com/qm-core@sha256:${"a".repeat(64)}`,
+      },
+      imageProvenance: { core: { kind: "source-build", source: "checkout" } },
+      architectures: { core: "amd64" },
+    }),
+  );
+  const fake = statefulAws(dir, oneServiceConfig(), {}, { migrationExitCode: 1 });
+  try {
+    await assert.rejects(
+      () => awsMigrateCandidate(oneServiceConfig(), dir, candidatePath),
+      /migration task arn:aws:ecs:us-west-2:123456789012:task\/canary exited 1: migration failed; Essential container in task exited/,
+    );
+    const calls = readFileSync(fake.log, "utf8");
+    assert.match(calls, /ecs deregister-task-definition/);
+    assert.match(calls, /dynamodb delete-item/);
+  } finally {
+    fake.restore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AWS candidate deploy migration failure preserves the runtime and releases the lease", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-aws-candidate-migrate-failure-"));
+  const candidatePath = join(dir, "candidate.json");
+  writeFileSync(
+    candidatePath,
+    JSON.stringify({
+      contract: 1,
+      accountId: "123456789012",
+      region: "us-west-2",
+      label: "candidate-deadbeef",
+      images: {
+        core: `123456789012.dkr.ecr.us-west-2.amazonaws.com/qm-core@sha256:${"a".repeat(64)}`,
+      },
+      imageProvenance: { core: { kind: "source-build", source: "checkout" } },
+      architectures: { core: "amd64" },
+    }),
+  );
+  const fake = statefulAws(dir, oneServiceConfig(), {}, { migrationExitCode: 1 });
+  const before = JSON.parse(readFileSync(fake.state, "utf8"));
+  try {
+    await assert.rejects(
+      () => awsUp(oneServiceConfig(), dir, { yes: true, candidate: candidatePath }),
+      /migration task arn:aws:ecs:us-west-2:123456789012:task\/canary exited 1: migration failed; Essential container in task exited/,
+    );
+    const calls = readFileSync(fake.log, "utf8");
+    assert.doesNotMatch(calls, /ecs (?:deregister-task-definition|update-service)/);
+    assert.equal(calls.match(/ecs register-task-definition/g)?.length, 1);
+    const state = JSON.parse(readFileSync(fake.state, "utf8"));
+    assert.equal(state.services["acme-core"].taskDefinition, before.services["acme-core"].taskDefinition);
+    assert.match(calls, /dynamodb delete-item/);
+  } finally {
+    fake.restore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const linearService = {
+  ecrRepository: "qm-linear",
+  ecsService: "acme-linear",
+  cpu: 256,
+  memory: 512,
+  architecture: "amd64" as const,
+};
+
 const twoServiceConfig = (): QmConfig => ({
   ...config,
-  services: ["core", "web-ui"],
-  aws: { ...config.aws!, services: { core: config.aws!.services.core!, "web-ui": config.aws!.services["web-ui"]! } },
+  plugins: [{ name: "linear", image: "ghcr.io/acme/linear:1" }],
+  aws: { ...config.aws!, services: { core: config.aws!.services.core!, linear: linearService } },
 });
 
 function manifestItems(
@@ -2355,9 +3461,10 @@ function manifestItems(
     id: string;
     previous?: string;
     imageLabel?: string;
-    sandboxImage?: string;
     dbSnapshot?: string;
+    dbRestorePoint?: string;
     tasks: Record<string, string>;
+    counts?: Record<string, number>;
     imageProvenance?: Record<
       string,
       | { kind: "configured"; source: string }
@@ -2390,11 +3497,11 @@ test("rollback uses a coherent durable manifest across independent service histo
   const multi = twoServiceConfig();
   const old = {
     core: "arn:aws:ecs:us-west-2:123456789012:task-definition/acme-core:7",
-    "web-ui": "arn:aws:ecs:us-west-2:123456789012:task-definition/acme-web-ui:4",
+    linear: "arn:aws:ecs:us-west-2:123456789012:task-definition/acme-linear:4",
   };
   const current = {
     core: "arn:aws:ecs:us-west-2:123456789012:task-definition/acme-core:9",
-    "web-ui": "arn:aws:ecs:us-west-2:123456789012:task-definition/acme-web-ui:8",
+    linear: "arn:aws:ecs:us-west-2:123456789012:task-definition/acme-linear:8",
   };
   const fake = statefulAws(
     dir,
@@ -2411,7 +3518,7 @@ test("rollback uses a coherent durable manifest across independent service histo
     await awsRollback(multi);
     const calls = readFileSync(fake.log, "utf8");
     assert.match(calls, /--task-definition arn:aws:ecs:us-west-2:123456789012:task-definition\/acme-core:7/);
-    assert.match(calls, /--task-definition arn:aws:ecs:us-west-2:123456789012:task-definition\/acme-web-ui:4/);
+    assert.match(calls, /--task-definition arn:aws:ecs:us-west-2:123456789012:task-definition\/acme-linear:4/);
     const state = JSON.parse(readFileSync(fake.state, "utf8"));
     assert.equal(state.dynamo["deployment/current"].manifestId.S, "old");
   } finally {
@@ -2450,6 +3557,90 @@ test("AWS rollback surfaces the pre-deploy database snapshot of the deployment i
       out,
       /restore-db-instance-from-db-snapshot --db-snapshot-identifier acme-qm-core-predeploy-current --db-instance-identifier acme-qm-core-restored --region us-west-2, then repoint the stack at the restored instance/,
     );
+  } finally {
+    console.log = log;
+    fake.restore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AWS rollback surfaces the restore point recorded before the rolled-back deployment", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-aws-rollback-restore-point-"));
+  const single = oneServiceConfig();
+  const fake = statefulAws(
+    dir,
+    single,
+    manifestItems(
+      [
+        { id: "old", tasks: { core: "arn:aws:ecs:us-west-2:123456789012:task-definition/acme-core:7" } },
+        {
+          id: "current",
+          previous: "old",
+          dbRestorePoint: "2026-07-29T00:00:00.000Z",
+          tasks: { core: "arn:aws:ecs:us-west-2:123456789012:task-definition/acme-core:9" },
+        },
+      ],
+      "current",
+    ),
+  );
+  const lines: string[] = [];
+  const log = console.log;
+  console.log = (...parts: unknown[]): void => void lines.push(parts.join(" "));
+  try {
+    await awsRollback(single);
+    const out = lines.join("\n");
+    assert.match(
+      out,
+      /the database restore point taken before the first rolled-back deployment is 2026-07-29T00:00:00\.000Z/,
+    );
+    assert.match(
+      out,
+      /restore-db-instance-to-point-in-time --source-db-instance-identifier acme-qm-core --target-db-instance-identifier acme-qm-core-restored --restore-time 2026-07-29T00:00:00\.000Z --region us-west-2, then repoint the stack at the restored instance/,
+    );
+  } finally {
+    console.log = log;
+    fake.restore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AWS rollback across a mixed chain surfaces the oldest rolled-back restore, legacy snapshot included", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-aws-rollback-mixed-chain-"));
+  const single = oneServiceConfig();
+  const fake = statefulAws(
+    dir,
+    single,
+    manifestItems(
+      [
+        { id: "a", tasks: { core: "arn:aws:ecs:us-west-2:123456789012:task-definition/acme-core:5" } },
+        {
+          id: "b",
+          previous: "a",
+          dbSnapshot: "acme-qm-core-predeploy-b",
+          tasks: { core: "arn:aws:ecs:us-west-2:123456789012:task-definition/acme-core:7" },
+        },
+        {
+          id: "c",
+          previous: "b",
+          dbRestorePoint: "2026-07-29T00:00:00.000Z",
+          tasks: { core: "arn:aws:ecs:us-west-2:123456789012:task-definition/acme-core:9" },
+        },
+      ],
+      "c",
+    ),
+  );
+  const lines: string[] = [];
+  const log = console.log;
+  console.log = (...parts: unknown[]): void => void lines.push(parts.join(" "));
+  try {
+    await awsRollback(single, "a");
+    const out = lines.join("\n");
+    assert.match(
+      out,
+      /the database snapshot taken before the first rolled-back deployment is acme-qm-core-predeploy-b \(restore: aws rds restore-db-instance-from-db-snapshot/,
+      "the legacy snapshot on the oldest rolled-back deployment wins over the newer restore point",
+    );
+    assert.doesNotMatch(out, /2026-07-29T00:00:00\.000Z/);
   } finally {
     console.log = log;
     fake.restore();
@@ -2513,7 +3704,6 @@ test("AWS rollback surfaces the snapshot even when a rotation manifest sits dire
         {
           id: "r",
           previous: "b",
-          sandboxImage: `registry.fly.io/acme-sandboxes@sha256:${"c".repeat(64)}`,
           tasks: { core: "arn:aws:ecs:us-west-2:123456789012:task-definition/acme-core:5" },
         },
         {
@@ -2698,13 +3888,13 @@ test("rollback refuses an incomplete manifest before mutating ECS", async () => 
     manifestItems(
       [
         { id: "old", tasks: { core: "core:1" } },
-        { id: "current", previous: "old", tasks: { core: "core:2", "web-ui": "web:2" } },
+        { id: "current", previous: "old", tasks: { core: "core:2", linear: "web:2" } },
       ],
       "current",
     ),
   );
   try {
-    await assert.rejects(() => awsRollback(multi), /missing workloads: web-ui/);
+    await assert.rejects(() => awsRollback(multi), /missing workloads: linear/);
     assert.doesNotMatch(readFileSync(fake.log, "utf8"), /ecs update-service/);
   } finally {
     fake.restore();
@@ -2774,7 +3964,7 @@ test("aws logs never reinterprets --tail and interleaves all workloads instead o
     await awsLogs(twoServices, undefined, { follow: false });
     const out = lines.join("\n").replace(/\x1b\[[0-9;]*m/g, "");
     assert.match(out, /core\s*\| line-from-/);
-    assert.match(out, /web-ui\s*\| line-from-/);
+    assert.match(out, /linear\s*\| line-from-/);
   } finally {
     console.log = log;
     fake.restore();
@@ -2916,43 +4106,6 @@ test("AWS live check rejects downed services and classifies probe errors as live
   }
 });
 
-test("AWS live check with an unresolved sandbox pin still evaluates core runtime health", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "qm-aws-live-unresolved-pin-"));
-  const base = oneServiceConfig();
-  const single: QmConfig = {
-    ...base,
-    sandbox: { backend: "sprites", app: "acme-sandboxes", secretEnv: ["ACME_API_KEY"] },
-  };
-  const taskArn = "arn:aws:ecs:us-west-2:123456789012:task-definition/acme-core:1";
-  const fake = statefulAws(
-    dir,
-    single,
-    manifestItems([{ id: "current", imageLabel: "release", tasks: { core: taskArn } }], "current"),
-    { primaryFailedTasks: true },
-  );
-  try {
-    await assert.rejects(
-      () => awsCheckLive(single, { report: false }),
-      (error: unknown) => {
-        assert.ok(error instanceof Error);
-        assert.match(
-          error.message,
-          /sandbox pin: AWS deploys take the sandbox layer-image pin from the deployment manifest, which has none/,
-        );
-        assert.match(
-          error.message,
-          /skipped only the core expected-environment and rendered task-definition comparisons/,
-        );
-        assert.match(error.message, /core: configured task is not the sole healthy PRIMARY deployment/);
-        return true;
-      },
-    );
-  } finally {
-    fake.restore();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 test("AWS live check rejects an ingress target group without a healthy target", async () => {
   const dir = mkdtempSync(join(tmpdir(), "qm-aws-live-health-"));
   const single = oneServiceConfig();
@@ -2965,7 +4118,7 @@ test("AWS live check rejects an ingress target group without a healthy target", 
       () => awsCheckLive(single),
       (error: unknown) =>
         error instanceof Error &&
-        /core target group has no healthy targets/.test(error.message) &&
+        /core-public target group has no healthy targets/.test(error.message) &&
         (error as { clause?: string }).clause === "aws.live-drift",
     );
   } finally {
@@ -3046,6 +4199,17 @@ test("AWS live check uses the package-pinned source image without consulting mut
   process.env.PATH = `${dir}:${priorPath}`;
   try {
     await assert.doesNotReject(() => awsCheckLive(single, { report: false }));
+    await assert.rejects(
+      () =>
+        awsCheckLive(
+          {
+            ...single,
+            aws: { ...single.aws!, services: { core: { ...single.aws!.services.core!, architecture: "arm64" } } },
+          },
+          { report: false },
+        ),
+      /task-definition drift.*runtimePlatform.cpuArchitecture/,
+    );
     process.env.AWS_FAKE_SECRET_VALUE = "short";
     await assert.rejects(() => awsCheckLive(single, { report: false }), /secret CORE_SIGNING_SECRET/);
     if (priorSecretValue === undefined) delete process.env.AWS_FAKE_SECRET_VALUE;
@@ -3055,7 +4219,7 @@ test("AWS live check uses the package-pinned source image without consulting mut
     const overridden: QmConfig = {
       ...single,
       imageOverrides: { core: `ghcr.io/acme/core@sha256:${"b".repeat(64)}` },
-      aws: { ...single.aws!, services: { core: { ...single.aws!.services.core!, architecture: "arm64" } } },
+      aws: { ...single.aws!, services: { core: { ...single.aws!.services.core!, architecture: "amd64" } } },
     };
     await assert.rejects(
       () => awsCheckLive(overridden, { report: false }),
@@ -3189,10 +4353,10 @@ test("AWS rejects stale service entries after a workload is removed", async () =
     ...single,
     aws: {
       ...single.aws!,
-      services: { ...single.aws!.services, portal: config.aws!.services.portal! },
+      services: { ...single.aws!.services, linear: linearService },
     },
   };
-  const expected = /aws\.services topology mismatch \(disabled workloads: portal\)/;
+  const expected = /aws\.services topology mismatch \(disabled workloads: linear\)/;
   await assert.rejects(() => awsUp(stale, process.cwd(), { dryRun: true }), expected);
   await assert.rejects(() => awsCheckLive(stale, { report: false }), expected);
   assert.throws(() => awsStatus(stale), expected);
@@ -3420,7 +4584,7 @@ test("AWS up requires a complete trusted baseline before a partial deployment", 
 
   const tasks = {
     core: "arn:aws:ecs:us-west-2:123456789012:task-definition/acme-core:1",
-    "web-ui": "arn:aws:ecs:us-west-2:123456789012:task-definition/acme-web-ui:1",
+    linear: "arn:aws:ecs:us-west-2:123456789012:task-definition/acme-linear:1",
   };
   const baseline = statefulAws(
     dir,
@@ -3433,7 +4597,7 @@ test("AWS up requires a complete trusted baseline before a partial deployment", 
           tasks,
           imageProvenance: {
             core: { kind: "source-build" },
-            "web-ui": { kind: "configured", source: "ghcr.io/qm/qm-web-ui:0.1.0" },
+            linear: { kind: "configured", source: "ghcr.io/acme/linear:1" },
           },
         },
       ],
@@ -3441,11 +4605,11 @@ test("AWS up requires a complete trusted baseline before a partial deployment", 
     ),
   );
   const state = JSON.parse(readFileSync(baseline.state, "utf8"));
-  state.definitions[tasks["web-ui"]] = {
+  state.definitions[tasks.linear] = {
     containerDefinitions: [
       {
-        name: "web-ui",
-        image: `123456789012.dkr.ecr.us-west-2.amazonaws.com/qm-web-ui@sha256:${"d".repeat(64)}`,
+        name: "linear",
+        image: `123456789012.dkr.ecr.us-west-2.amazonaws.com/qm-linear@sha256:${"d".repeat(64)}`,
       },
     ],
   };
@@ -3460,11 +4624,75 @@ test("AWS up requires a complete trusted baseline before a partial deployment", 
     const after = JSON.parse(readFileSync(baseline.state, "utf8"));
     const currentId = after.dynamo["deployment/current"].manifestId.S;
     const current = JSON.parse(after.dynamo[`deployment/manifest/${currentId}`].manifest.S);
-    assert.equal(current.tasks["web-ui"], tasks["web-ui"]);
+    assert.equal(current.tasks.linear, tasks.linear);
     assert.deepEqual(current.imageProvenance, {
       core: { kind: "configured", source: manifestRef("core") },
-      "web-ui": { kind: "configured", source: "ghcr.io/qm/qm-web-ui:0.1.0" },
+      linear: { kind: "configured", source: "ghcr.io/acme/linear:1" },
     });
+  } finally {
+    process.env.PATH = priorPath;
+    baseline.restore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AWS up can introduce a selected workload onto a trusted deployment baseline", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-aws-partial-add-"));
+  const multi = twoServiceConfig();
+  const coreTask = "arn:aws:ecs:us-west-2:123456789012:task-definition/acme-core:1";
+  const baseline = statefulAws(
+    dir,
+    multi,
+    manifestItems(
+      [
+        {
+          id: "baseline",
+          imageLabel: "previous",
+          tasks: { core: coreTask },
+          imageProvenance: { core: { kind: "configured", source: "ghcr.io/acme/qm-core:0.1.0" } },
+        },
+      ],
+      "baseline",
+    ),
+  );
+  const state = JSON.parse(readFileSync(baseline.state, "utf8"));
+  state.definitions[coreTask] = {
+    containerDefinitions: [
+      {
+        name: "core",
+        image: `123456789012.dkr.ecr.us-west-2.amazonaws.com/qm-core@sha256:${"d".repeat(64)}`,
+      },
+    ],
+  };
+  writeFileSync(baseline.state, JSON.stringify(state));
+  await assert.rejects(
+    () => awsUp(multi, dir, { dryRun: true, only: ["linear"] }),
+    /selected workload linear .* must be scaled to zero before adoption/,
+  );
+  state.services["acme-linear"].desiredCount = 0;
+  writeFileSync(baseline.state, JSON.stringify(state));
+  const dockerBin = join(dir, "docker");
+  writeFileSync(dockerBin, "#!/bin/sh\nexit 0\n");
+  chmodSync(dockerBin, 0o755);
+  const priorPath = process.env.PATH;
+  process.env.PATH = `${dir}:${priorPath}`;
+  try {
+    await awsUp(multi, dir, { yes: true, only: ["linear"] });
+    const after = JSON.parse(readFileSync(baseline.state, "utf8"));
+    const currentId = after.dynamo["deployment/current"].manifestId.S;
+    const current = JSON.parse(after.dynamo[`deployment/manifest/${currentId}`].manifest.S);
+    assert.equal(current.tasks.core, coreTask);
+    assert.match(current.tasks.linear, /task-definition\/acme-linear:2$/);
+    const previous = JSON.parse(after.dynamo["deployment/manifest/baseline"].manifest.S);
+    assert.match(previous.tasks.linear, /task-definition\/acme-linear:1$/);
+    assert.equal(previous.counts.linear, 0);
+    const calls = readFileSync(baseline.log, "utf8");
+    assert.doesNotMatch(calls, /ecs update-service .*--service acme-core/);
+    assert.match(calls, /ecs update-service .*--service acme-linear/);
+    await awsRollback(multi);
+    const rolledBack = JSON.parse(readFileSync(baseline.state, "utf8"));
+    assert.match(rolledBack.services["acme-linear"].taskDefinition, /task-definition\/acme-linear:1$/);
+    assert.equal(rolledBack.services["acme-linear"].desiredCount, 0);
   } finally {
     process.env.PATH = priorPath;
     baseline.restore();
@@ -3493,22 +4721,22 @@ test("AWS up cleans staging tags when ECS deployment fails", async () => {
   }
 });
 
-test("AWS up succeeds while a protected old task keeps the rollout from completing, even with a historical failed task", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "qm-aws-up-drain-"));
+test("AWS up looks up the front door by the configured ALB name", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-aws-up-alb-"));
   const dockerBin = join(dir, "docker");
   writeFileSync(dockerBin, "#!/bin/sh\nexit 0\n");
   chmodSync(dockerBin, 0o755);
-  const drainConfig = (): QmConfig => {
+  const albConfig = (): QmConfig => {
     const base = oneServiceConfig();
     return { ...base, aws: { ...base.aws!, alb: "legacy-alb" } };
   };
-  const fake = statefulAws(dir, drainConfig(), {}, { drainRollout: true });
+  const fake = statefulAws(dir, albConfig());
   const priorPath = process.env.PATH;
   process.env.PATH = `${dir}:${priorPath}`;
   try {
-    await awsUp(drainConfig(), dir, { yes: true });
+    await awsUp(albConfig(), dir, { yes: true });
     const state = JSON.parse(readFileSync(fake.state, "utf8"));
-    assert.ok(state.dynamo["deployment/current"], "deployment manifest recorded despite the draining old task");
+    assert.ok(state.dynamo["deployment/current"]);
     const calls = readFileSync(fake.log, "utf8");
     assert.doesNotMatch(calls, /ecs wait services-stable/);
     assert.match(
@@ -3516,6 +4744,30 @@ test("AWS up succeeds while a protected old task keeps the rollout from completi
       /elbv2 describe-load-balancers --names legacy-alb/,
       "front-door lookup honors the configured ALB name",
     );
+  } finally {
+    process.env.PATH = priorPath;
+    fake.restore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AWS up waits for native blue-green success instead of trusting the stale legacy rollout field", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-aws-up-blue-green-"));
+  const dockerBin = join(dir, "docker");
+  writeFileSync(dockerBin, "#!/bin/sh\nexit 0\n");
+  chmodSync(dockerBin, 0o755);
+  const fake = statefulAws(dir, oneServiceConfig(), {}, { blueGreenBakePolls: 4 });
+  const priorPath = process.env.PATH;
+  process.env.PATH = `${dir}:${priorPath}`;
+  try {
+    await awsUp(oneServiceConfig(), dir, { yes: true });
+    const state = JSON.parse(readFileSync(fake.state, "utf8"));
+    assert.ok(state.blueGreenPolls > 4);
+    assert.ok(state.dynamo["deployment/current"]);
+    const calls = readFileSync(fake.log, "utf8");
+    assert.match(calls, /ecs list-service-deployments/);
+    assert.match(calls, /ecs describe-service-revisions/);
+    assert.doesNotMatch(calls, /--deployment-configuration/);
   } finally {
     process.env.PATH = priorPath;
     fake.restore();
@@ -3535,6 +4787,34 @@ test("AWS up tolerates a transient describe-services failure while polling the r
     await awsUp(oneServiceConfig(), dir, { yes: true });
     const state = JSON.parse(readFileSync(fake.state, "utf8"));
     assert.ok(state.describeFailedOnce, "the transient failure was actually injected");
+    assert.ok(state.dynamo["deployment/current"], "deploy succeeded despite the transient poll failure");
+  } finally {
+    process.env.PATH = priorPath;
+    fake.restore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AWS up tolerates a transient native blue-green status failure while polling the rollout", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-aws-up-transient-native-status-"));
+  const dockerBin = join(dir, "docker");
+  writeFileSync(dockerBin, "#!/bin/sh\nexit 0\n");
+  chmodSync(dockerBin, 0o755);
+  const fake = statefulAws(
+    dir,
+    oneServiceConfig(),
+    {},
+    {
+      blueGreenBakePolls: 2,
+      failNativeStatusOnceAfterUpdate: true,
+    },
+  );
+  const priorPath = process.env.PATH;
+  process.env.PATH = `${dir}:${priorPath}`;
+  try {
+    await awsUp(oneServiceConfig(), dir, { yes: true });
+    const state = JSON.parse(readFileSync(fake.state, "utf8"));
+    assert.ok(state.nativeStatusFailedOnce, "the transient failure was actually injected");
     assert.ok(state.dynamo["deployment/current"], "deploy succeeded despite the transient poll failure");
   } finally {
     process.env.PATH = priorPath;
@@ -3624,6 +4904,34 @@ test("AWS up still fails fast on a FAILED rollout state — the ECS circuit-brea
   }
 });
 
+for (const running of [0, 1]) {
+  test(`AWS up treats a lingering INACTIVE deployment as retired only once its tasks stop: runningCount=${running}`, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "qm-aws-up-inactive-deployment-"));
+    const dockerBin = join(dir, "docker");
+    writeFileSync(dockerBin, "#!/bin/sh\nexit 0\n");
+    chmodSync(dockerBin, 0o755);
+    const fake = statefulAws(dir, oneServiceConfig(), {}, { inactiveDeploymentRunning: running });
+    const priorPath = process.env.PATH;
+    const priorDeadline = process.env.QM_AWS_ROLLOUT_DEADLINE_MS;
+    process.env.PATH = `${dir}:${priorPath}`;
+    process.env.QM_AWS_ROLLOUT_DEADLINE_MS = "1500";
+    try {
+      if (running === 0) await awsUp(oneServiceConfig(), dir, { yes: true });
+      else
+        await assert.rejects(
+          () => awsUp(oneServiceConfig(), dir, { yes: true }),
+          /timed out waiting for the AWS rollout/,
+        );
+    } finally {
+      process.env.PATH = priorPath;
+      if (priorDeadline === undefined) delete process.env.QM_AWS_ROLLOUT_DEADLINE_MS;
+      else process.env.QM_AWS_ROLLOUT_DEADLINE_MS = priorDeadline;
+      fake.restore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
 test("AWS up preserves the staging tag when stable-label promotion fails", async () => {
   const dir = mkdtempSync(join(tmpdir(), "qm-aws-up-promotion-"));
   const dockerBin = join(dir, "docker");
@@ -3691,435 +4999,6 @@ test("AWS up keeps a healthy rollout and its staging tag when the manifest write
   }
 });
 
-test("AWS rejects the Fly sandbox pin on MicroVM stacks and a frozen config override", async () => {
-  const { sandbox: _sandbox, ...microvm } = config;
-  const image = `registry.fly.io/acme-sandboxes@sha256:${"c".repeat(64)}`;
-  await assert.rejects(() => awsPinSandbox(microvm as QmConfig, image), /Lambda MicroVM sandboxes.*infra build-image/);
-  await assert.rejects(() => awsPinSandbox(config, image), /freezes the sandbox pin/);
-});
-
-const flySandboxPinlessConfig = (): QmConfig => ({
-  ...oneServiceConfig(),
-  sandbox: { backend: "sprites", app: "acme-sandboxes" },
-});
-
-const CORE_TASK = "arn:aws:ecs:us-west-2:123456789012:task-definition/acme-core:1";
-const CORE_IMAGE = `123456789012.dkr.ecr.us-west-2.amazonaws.com/qm-core@sha256:${"a".repeat(64)}`;
-const NEW_PIN = `registry.fly.io/acme-sandboxes@sha256:${"c".repeat(64)}`;
-const OLD_PIN = `registry.fly.io/acme-sandboxes@sha256:${"b".repeat(64)}`;
-const FAILED_PIN = `registry.fly.io/acme-sandboxes@sha256:${"d".repeat(64)}`;
-const REBUILT_PIN = `registry.fly.io/acme-sandboxes@sha256:${"e".repeat(64)}`;
-
-function seedCoreDefinition(statePath: string): void {
-  const single = flySandboxPinlessConfig();
-  const arns = Object.fromEntries(
-    computedSecrets(single).map((secret) => [
-      secret.name,
-      "arn:aws:secretsmanager:us-west-2:123456789012:secret:test-AbCdEf",
-    ]),
-  );
-  const state = JSON.parse(readFileSync(statePath, "utf8"));
-  state.definitions[CORE_TASK] = renderTaskDefinition(
-    { ...single, sandbox: { ...single.sandbox!, image: OLD_PIN } },
-    "core",
-    CORE_IMAGE,
-    arns,
-  );
-  writeFileSync(statePath, JSON.stringify(state));
-}
-
-function currentManifestOf(statePath: string): { id: string; manifest: Record<string, unknown> } {
-  const state = JSON.parse(readFileSync(statePath, "utf8"));
-  const id = state.dynamo["deployment/current"].manifestId.S as string;
-  return { id, manifest: JSON.parse(state.dynamo[`deployment/manifest/${id}`].manifest.S) as Record<string, unknown> };
-}
-
-function coreTaskEnv(statePath: string): { task: string; env: Record<string, string> } {
-  const state = JSON.parse(readFileSync(statePath, "utf8"));
-  const task = state.services["acme-core"].taskDefinition as string;
-  const container = (state.definitions[task].containerDefinitions as Array<Record<string, unknown>>).find(
-    (item) => item.name === "core",
-  )!;
-  const env = Object.fromEntries(
-    (container.environment as Array<{ name: string; value: string }>).map((item) => [item.name, item.value]),
-  ) as Record<string, string>;
-  return { task, env };
-}
-
-test("sandbox pin repoints a live core through a re-rendered task and records the manifest under the deployed baseline's label", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "qm-aws-pin-live-"));
-  const single = flySandboxPinlessConfig();
-  const fake = statefulAws(
-    dir,
-    single,
-    manifestItems(
-      [{ id: "baseline", imageLabel: "previous", sandboxImage: OLD_PIN, tasks: { core: CORE_TASK } }],
-      "baseline",
-    ),
-    { failTransactionPuts: 2 },
-  );
-  seedCoreDefinition(fake.state);
-  try {
-    await awsPinSandbox(single, NEW_PIN);
-    const { task, env } = coreTaskEnv(fake.state);
-    assert.notEqual(task, CORE_TASK, "core was repointed to a re-rendered task definition");
-    assert.equal(env.FLY_BASE_IMAGE, NEW_PIN, "the re-rendered task boots sandboxes from the published pin");
-    const { id, manifest } = currentManifestOf(fake.state);
-    assert.equal(manifest.sandboxImage, NEW_PIN);
-    assert.deepEqual(manifest.tasks, { core: task });
-    assert.equal(manifest.previous, "baseline");
-    assert.equal(
-      manifest.imageLabel,
-      "previous",
-      "the pin manifest keeps the deployed baseline's label, not the bumped aws.imageLabel",
-    );
-    const state = JSON.parse(readFileSync(fake.state, "utf8"));
-    assert.equal(state.dynamo["deployment/label/previous"].manifestId.S, id);
-    assert.equal(state.transactAttempts, 3, "two transient manifest-write failures are absorbed by in-process retries");
-    assert.match(readFileSync(fake.log, "utf8"), /ecs update-service .*--service acme-core/);
-  } finally {
-    fake.restore();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("sandbox pin on a scaled-to-zero core records a carried manifest without touching ECS", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "qm-aws-pin-carried-"));
-  const single = flySandboxPinlessConfig();
-  const fake = statefulAws(
-    dir,
-    single,
-    manifestItems(
-      [{ id: "baseline", imageLabel: "previous", sandboxImage: OLD_PIN, tasks: { core: CORE_TASK } }],
-      "baseline",
-    ),
-  );
-  const state = JSON.parse(readFileSync(fake.state, "utf8"));
-  state.services["acme-core"].desiredCount = 0;
-  writeFileSync(fake.state, JSON.stringify(state));
-  try {
-    await awsPinSandbox(single, NEW_PIN);
-    const { id, manifest } = currentManifestOf(fake.state);
-    assert.notEqual(id, "baseline");
-    assert.equal(manifest.sandboxImage, NEW_PIN);
-    assert.deepEqual(
-      manifest.tasks,
-      { core: CORE_TASK },
-      "the pin is carried on the recorded tasks; it takes effect on the next up",
-    );
-    assert.equal(manifest.imageLabel, "previous");
-    assert.doesNotMatch(readFileSync(fake.log, "utf8"), /ecs update-service|ecs register-task-definition/);
-  } finally {
-    fake.restore();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("a failed sandbox-pin rollout restores the prior core task and records no manifest", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "qm-aws-pin-rollback-"));
-  const single = flySandboxPinlessConfig();
-  const fake = statefulAws(
-    dir,
-    single,
-    manifestItems(
-      [{ id: "baseline", imageLabel: "previous", sandboxImage: OLD_PIN, tasks: { core: CORE_TASK } }],
-      "baseline",
-    ),
-    { ignoreUpdate: true },
-  );
-  seedCoreDefinition(fake.state);
-  try {
-    await assert.rejects(() => awsPinSandbox(single, NEW_PIN), /did not reach the requested state/);
-    const state = JSON.parse(readFileSync(fake.state, "utf8"));
-    assert.equal(state.services["acme-core"].taskDefinition, CORE_TASK);
-    assert.equal(state.dynamo["deployment/current"].manifestId.S, "baseline");
-    const calls = readFileSync(fake.log, "utf8");
-    assert.match(calls, /ecs update-service .*--service acme-core/);
-    assert.doesNotMatch(calls, /dynamodb transact-write-items/);
-  } finally {
-    fake.restore();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("a manifest-write failure after the pin repoint is recoverable: the retry records it and up keeps the published pin", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "qm-aws-pin-manifest-failure-"));
-  const dockerBin = join(dir, "docker");
-  writeFileSync(dockerBin, `#!/usr/bin/env node\nconsole.log("Digest: sha256:${"a".repeat(64)}");\n`);
-  chmodSync(dockerBin, 0o755);
-  const single = flySandboxPinlessConfig();
-  const fake = statefulAws(
-    dir,
-    single,
-    manifestItems(
-      [{ id: "baseline", imageLabel: "release", sandboxImage: OLD_PIN, tasks: { core: CORE_TASK } }],
-      "baseline",
-    ),
-    { failTransactionPuts: 3 },
-  );
-  seedCoreDefinition(fake.state);
-  const priorPath = process.env.PATH;
-  process.env.PATH = `${dir}:${priorPath}`;
-  try {
-    await assert.rejects(() => awsPinSandbox(single, NEW_PIN), /rerun `qm sandbox publish` to record the pin/);
-    const half = JSON.parse(readFileSync(fake.state, "utf8"));
-    const repointed = half.services["acme-core"].taskDefinition as string;
-    assert.notEqual(repointed, CORE_TASK, "the live repoint stays applied");
-    assert.equal(
-      half.dynamo["deployment/current"].manifestId.S,
-      "baseline",
-      "the durable manifest still names the stale pin",
-    );
-
-    await awsPinSandbox(single, NEW_PIN);
-    const retried = JSON.parse(readFileSync(fake.state, "utf8"));
-    assert.equal(retried.services["acme-core"].taskDefinition, repointed, "the retry records without another repoint");
-    const { manifest } = currentManifestOf(fake.state);
-    assert.equal(manifest.sandboxImage, NEW_PIN);
-    assert.deepEqual(manifest.tasks, { core: repointed });
-
-    await awsUp(single, dir, { yes: true });
-    const { env } = coreTaskEnv(fake.state);
-    assert.equal(env.FLY_BASE_IMAGE, NEW_PIN, "up resolves the recorded pin instead of reverting the published image");
-    assert.equal(currentManifestOf(fake.state).manifest.sandboxImage, NEW_PIN);
-  } finally {
-    process.env.PATH = priorPath;
-    fake.restore();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("a manifest-write failure rerun with a different digest still converges: publish repoints to the rebuilt pin and up keeps it", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "qm-aws-pin-rerun-digest-"));
-  const dockerBin = join(dir, "docker");
-  writeFileSync(dockerBin, `#!/usr/bin/env node\nconsole.log("Digest: sha256:${"a".repeat(64)}");\n`);
-  chmodSync(dockerBin, 0o755);
-  const single = flySandboxPinlessConfig();
-  const fake = statefulAws(
-    dir,
-    single,
-    manifestItems(
-      [{ id: "baseline", imageLabel: "release", sandboxImage: OLD_PIN, tasks: { core: CORE_TASK } }],
-      "baseline",
-    ),
-    { failTransactionPuts: 3 },
-  );
-  seedCoreDefinition(fake.state);
-  const priorPath = process.env.PATH;
-  process.env.PATH = `${dir}:${priorPath}`;
-  try {
-    await assert.rejects(() => awsPinSandbox(single, FAILED_PIN), /rerun `qm sandbox publish` to record the pin/);
-    const half = coreTaskEnv(fake.state);
-    assert.notEqual(half.task, CORE_TASK, "the repoint to the failed pin stays applied");
-    assert.equal(half.env.FLY_BASE_IMAGE, FAILED_PIN);
-    assert.equal(
-      currentManifestOf(fake.state).manifest.sandboxImage,
-      OLD_PIN,
-      "the durable manifest still names the previous pin",
-    );
-
-    await awsPinSandbox(single, REBUILT_PIN);
-    const rerun = coreTaskEnv(fake.state);
-    assert.equal(rerun.env.FLY_BASE_IMAGE, REBUILT_PIN, "the rerun repoints core to the rebuilt digest");
-    const { manifest } = currentManifestOf(fake.state);
-    assert.equal(manifest.sandboxImage, REBUILT_PIN);
-    assert.deepEqual(manifest.tasks, { core: rerun.task });
-
-    await awsUp(single, dir, { yes: true });
-    assert.equal(
-      coreTaskEnv(fake.state).env.FLY_BASE_IMAGE,
-      REBUILT_PIN,
-      "up keeps the rerun's pin instead of reverting it",
-    );
-    assert.equal(currentManifestOf(fake.state).manifest.sandboxImage, REBUILT_PIN);
-  } finally {
-    process.env.PATH = priorPath;
-    fake.restore();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("sandbox publish refuses to record a core manually repointed at a different workload image", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "qm-aws-pin-manual-repoint-"));
-  const single = flySandboxPinlessConfig();
-  const fake = statefulAws(
-    dir,
-    single,
-    manifestItems(
-      [{ id: "baseline", imageLabel: "release", sandboxImage: OLD_PIN, tasks: { core: CORE_TASK } }],
-      "baseline",
-    ),
-  );
-  seedCoreDefinition(fake.state);
-  try {
-    await awsPinSandbox(single, NEW_PIN);
-    const recorded = currentManifestOf(fake.state);
-    const deployedTask = (recorded.manifest.tasks as Record<string, string>).core!;
-
-    const state = JSON.parse(readFileSync(fake.state, "utf8"));
-    const manual = "arn:aws:ecs:us-west-2:123456789012:task-definition/acme-core:99";
-    const definition = structuredClone(state.definitions[deployedTask]) as {
-      taskDefinitionArn: string;
-      containerDefinitions: Array<{ image: string }>;
-    };
-    definition.taskDefinitionArn = manual;
-    definition.containerDefinitions[0]!.image = `123456789012.dkr.ecr.us-west-2.amazonaws.com/qm-core@sha256:${"9".repeat(64)}`;
-    state.definitions[manual] = definition;
-    state.services["acme-core"].taskDefinition = manual;
-    writeFileSync(fake.state, JSON.stringify(state));
-
-    await assert.rejects(
-      () => awsPinSandbox(single, NEW_PIN),
-      /differs from the deployment manifest's core task beyond the sandbox pin; run `qm up --yes` to converge first/,
-    );
-    const after = JSON.parse(readFileSync(fake.state, "utf8"));
-    assert.equal(
-      after.dynamo["deployment/current"].manifestId.S,
-      recorded.id,
-      "the manual task is never recorded as the manifest's core task",
-    );
-    assert.equal(
-      after.services["acme-core"].taskDefinition,
-      manual,
-      "publish mutates nothing before the converge guard",
-    );
-  } finally {
-    fake.restore();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("up resolves the sandbox pin from the deployment manifest once the config override is removed", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "qm-aws-pin-from-manifest-"));
-  const dockerBin = join(dir, "docker");
-  writeFileSync(dockerBin, `#!/usr/bin/env node\nconsole.log("Digest: sha256:${"a".repeat(64)}");\n`);
-  chmodSync(dockerBin, 0o755);
-  const single = flySandboxPinlessConfig();
-  const fake = statefulAws(
-    dir,
-    single,
-    manifestItems(
-      [{ id: "baseline", imageLabel: "release", sandboxImage: NEW_PIN, tasks: { core: CORE_TASK } }],
-      "baseline",
-    ),
-  );
-  const priorPath = process.env.PATH;
-  process.env.PATH = `${dir}:${priorPath}`;
-  try {
-    await awsUp(single, dir, { yes: true });
-    const { task, env } = coreTaskEnv(fake.state);
-    assert.equal(
-      env.FLY_BASE_IMAGE,
-      NEW_PIN,
-      "core boots sandboxes from the manifest-recorded pin without a config override",
-    );
-    const { manifest } = currentManifestOf(fake.state);
-    assert.equal(manifest.sandboxImage, NEW_PIN);
-    assert.equal((manifest.tasks as Record<string, string>).core, task);
-  } finally {
-    process.env.PATH = priorPath;
-    fake.restore();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("up on a fly-sandbox stack fails closed before mutation when no pin source or no sandbox.app exists", async () => {
-  const single = flySandboxPinlessConfig();
-  const bareDir = mkdtempSync(join(tmpdir(), "qm-aws-pin-missing-"));
-  const bare = statefulAws(bareDir, single);
-  try {
-    await assert.rejects(() => awsUp(single, bareDir, { yes: true }), /first deploy on this stack set sandbox\.image/);
-    assert.doesNotMatch(
-      readFileSync(bare.log, "utf8"),
-      /rds create-db-snapshot|ecr get-login-password|ecs update-service|s3api put-object/,
-    );
-  } finally {
-    bare.restore();
-    rmSync(bareDir, { recursive: true, force: true });
-  }
-  const noApp: QmConfig = { ...single, sandbox: { backend: "sprites" } };
-  const noAppDir = mkdtempSync(join(tmpdir(), "qm-aws-pin-no-app-"));
-  const fake = statefulAws(
-    noAppDir,
-    noApp,
-    manifestItems(
-      [{ id: "baseline", imageLabel: "release", sandboxImage: NEW_PIN, tasks: { core: CORE_TASK } }],
-      "baseline",
-    ),
-  );
-  try {
-    await assert.rejects(() => awsUp(noApp, noAppDir, { dryRun: true }), /no sandbox\.app to boot it in/);
-  } finally {
-    fake.restore();
-    rmSync(noAppDir, { recursive: true, force: true });
-  }
-});
-
-test("an --only deploy that skips core needs no pin source and records the pin baked into the carried core task", async () => {
-  const tasks = {
-    core: CORE_TASK,
-    "web-ui": "arn:aws:ecs:us-west-2:123456789012:task-definition/acme-web-ui:1",
-  };
-  const seedWorkloads = (statePath: string): void => {
-    const state = JSON.parse(readFileSync(statePath, "utf8"));
-    state.definitions[CORE_TASK] = { containerDefinitions: [{ name: "core", image: CORE_IMAGE }] };
-    writeFileSync(statePath, JSON.stringify(state));
-  };
-
-  const overrideDir = mkdtempSync(join(tmpdir(), "qm-aws-only-pin-carry-"));
-  const dockerBin = join(overrideDir, "docker");
-  writeFileSync(dockerBin, "#!/bin/sh\nexit 0\n");
-  chmodSync(dockerBin, 0o755);
-  const overridden = twoServiceConfig();
-  const bakedPin = `registry.fly.io/acme-sandboxes@sha256:${"9".repeat(64)}`;
-  assert.notEqual(overridden.sandbox!.image, bakedPin);
-  const carried = statefulAws(
-    overrideDir,
-    overridden,
-    manifestItems([{ id: "baseline", imageLabel: "previous", sandboxImage: bakedPin, tasks }], "baseline"),
-  );
-  seedWorkloads(carried.state);
-  const priorPath = process.env.PATH;
-  process.env.PATH = `${overrideDir}:${priorPath}`;
-  try {
-    await awsUp(overridden, overrideDir, { yes: true, only: ["web-ui"] });
-    const { manifest } = currentManifestOf(carried.state);
-    assert.equal(
-      manifest.sandboxImage,
-      bakedPin,
-      "the recorded pin is the one baked into the carried core task, not the config override",
-    );
-    assert.equal((manifest.tasks as Record<string, string>).core, CORE_TASK);
-  } finally {
-    process.env.PATH = priorPath;
-    carried.restore();
-    rmSync(overrideDir, { recursive: true, force: true });
-  }
-
-  const pinlessDir = mkdtempSync(join(tmpdir(), "qm-aws-only-pinless-"));
-  const pinlessDocker = join(pinlessDir, "docker");
-  writeFileSync(pinlessDocker, "#!/bin/sh\nexit 0\n");
-  chmodSync(pinlessDocker, 0o755);
-  const pinless: QmConfig = { ...twoServiceConfig(), sandbox: { backend: "sprites", app: "acme-sandboxes" } };
-  const bare = statefulAws(
-    pinlessDir,
-    pinless,
-    manifestItems([{ id: "baseline", imageLabel: "previous", tasks }], "baseline"),
-  );
-  seedWorkloads(bare.state);
-  process.env.PATH = `${pinlessDir}:${priorPath}`;
-  try {
-    await awsUp(pinless, pinlessDir, { yes: true, only: ["web-ui"] });
-    const { manifest } = currentManifestOf(bare.state);
-    assert.equal(manifest.sandboxImage, undefined, "a core-less deploy never needs a pin on a pin-less stack");
-    assert.equal((manifest.tasks as Record<string, string>).core, CORE_TASK);
-  } finally {
-    process.env.PATH = priorPath;
-    bare.restore();
-    rmSync(pinlessDir, { recursive: true, force: true });
-  }
-});
-
 test("AWS front door tolerates exactly one extra port-80 HTTPS-redirect listener; any other extra listener still fails", async () => {
   const dir = mkdtempSync(join(tmpdir(), "qm-aws-front-door-listeners-"));
   const dockerBin = join(dir, "docker");
@@ -4145,41 +5024,10 @@ test("AWS front door tolerates exactly one extra port-80 HTTPS-redirect listener
     await run("redirect");
     await run(
       "forward",
-      /expected exactly one public listener plus at most one port-80 HTTPS-redirect listener, found HTTPS:443 \(default fixed-response\), HTTP:80 \(default forward\)/,
+      /expected exactly one public listener plus at most one port-80 HTTPS-redirect listener, found HTTPS:443 \(default forward\), HTTP:80 \(default forward\)/,
     );
   } finally {
     process.env.PATH = priorPath;
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("AWS live check accepts a successful deploy mid-drain: PRIMARY at full strength (historical failed task included) while a protected old task keeps the rollout IN_PROGRESS", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "qm-aws-check-drain-"));
-  const single = oneServiceConfig();
-  const taskArn = "arn:aws:ecs:us-west-2:123456789012:task-definition/acme-core:1";
-  const fake = statefulAws(
-    dir,
-    single,
-    manifestItems([{ id: "current", imageLabel: "release", tasks: { core: taskArn } }], "current"),
-    { drainRollout: true },
-  );
-  const state = JSON.parse(readFileSync(fake.state, "utf8"));
-  const secretArn = "arn:aws:secretsmanager:us-west-2:123456789012:secret:test-AbCdEf";
-  const arns = Object.fromEntries(computedSecrets(single).map((secret) => [secret.name, secretArn]));
-  state.definitions[taskArn] = {
-    ...renderTaskDefinition(
-      single,
-      "core",
-      `123456789012.dkr.ecr.us-west-2.amazonaws.com/qm-core@sha256:${"a".repeat(64)}`,
-      arns,
-    ),
-    taskDefinitionArn: taskArn,
-  };
-  writeFileSync(fake.state, JSON.stringify(state));
-  try {
-    await assert.doesNotReject(() => awsCheckLive(single, { report: false, configDir: dir }));
-  } finally {
-    fake.restore();
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -4188,12 +5036,12 @@ test("AWS renders config secretEnv extras and aliases as Secrets Manager referen
   const extras: QmConfig = {
     ...config,
     secretEnv: {
-      core: { OPENAI_API_KEY: "OPENAI_API_KEY", DEPLOY_APPS_SESSION_SECRET: "PORTAL_SESSION_SECRET" },
+      core: { OPENAI_API_KEY: "OPENAI_API_KEY", DEPLOY_APPS_SESSION_SECRET: "SHARED_SESSION_SECRET" },
       slack: { SLACK_AUX_BOT_TOKEN: "SLACK_AUX_BOT_TOKEN" },
     },
   };
   const image = `123456789012.dkr.ecr.us-west-2.amazonaws.com/qm-core@sha256:${"a".repeat(64)}`;
-  const task = renderTaskDefinition(extras, "core", image, { PORTAL_SESSION_SECRET: "arn:resolved:portal-session" });
+  const task = renderTaskDefinition(extras, "core", image, { SHARED_SESSION_SECRET: "arn:resolved:shared-session" });
   const secrets = Object.fromEntries(
     (task.containerDefinitions[0]!.secrets as Array<{ name: string; valueFrom: string }>).map((s) => [
       s.name,
@@ -4208,16 +5056,10 @@ test("AWS renders config secretEnv extras and aliases as Secrets Manager referen
   );
   assert.equal(
     secrets.DEPLOY_APPS_SESSION_SECRET,
-    "arn:resolved:portal-session",
+    "arn:resolved:shared-session",
     "an alias delivers the stored secret under its declared env name",
   );
-  assert.equal(secrets.PORTAL_SESSION_SECRET, undefined, "the alias adds no plain-name delivery on core");
-  const portalImage = `123456789012.dkr.ecr.us-west-2.amazonaws.com/qm-portal@sha256:${"a".repeat(64)}`;
-  const portalSecrets = (
-    renderTaskDefinition(extras, "portal", portalImage).containerDefinitions[0]!.secrets as Array<{ name: string }>
-  ).map((s) => s.name);
-  assert.ok(portalSecrets.includes("PORTAL_SESSION_SECRET"), "the portal keeps its own plain delivery");
-  assert.ok(!portalSecrets.includes("DEPLOY_APPS_SESSION_SECRET"));
+  assert.equal(secrets.SHARED_SESSION_SECRET, undefined, "the alias adds no plain-name delivery on core");
 });
 
 test("env.core.SANDBOX_BACKEND adopts the deployment's substrate; the default is sprites", () => {
@@ -4227,6 +5069,14 @@ test("env.core.SANDBOX_BACKEND adopts the deployment's substrate; the default is
     env: { ...config.env, core: { ...config.env.core, SANDBOX_BACKEND: "sprites" } },
   };
   assert.equal(serviceEnvironment(adopted, "core").SANDBOX_BACKEND, "sprites");
+  const agent37: QmConfig = {
+    ...config,
+    sandbox: undefined,
+    env: { ...config.env, core: { ...config.env.core, SANDBOX_BACKEND: "agent37" } },
+  };
+  const agent37Env = serviceEnvironment(agent37, "core");
+  assert.equal(agent37Env.SANDBOX_BACKEND, "agent37");
+  assert.equal(agent37Env.AWS_SANDBOX_IMAGE, undefined);
 });
 
 test("env.core.S3_BUCKET adopts a pre-existing snapshot bucket; the derived object store remains the default", () => {
@@ -4245,7 +5095,15 @@ test("AWS renders adopted logGroup and stopTimeout pins; the defaults stay deriv
     (derived.logConfiguration as { options: Record<string, string> }).options["awslogs-group"],
     "/ecs/acme-core",
   );
-  assert.equal(derived.stopTimeout, undefined);
+  assert.equal(derived.stopTimeout, 60, "core waits out its 30 s drain plus 30 s to hand turns back");
+  const withDrain = (drain: string): QmConfig => ({
+    ...config,
+    env: { ...config.env, core: { ...config.env.core, SHUTDOWN_DRAIN_MS: drain } },
+  });
+  assert.equal(renderTaskDefinition(withDrain("90000"), "core", image).containerDefinitions[0]!.stopTimeout, 120);
+  assert.throws(() => renderTaskDefinition(withDrain("90001"), "core", image), /SHUTDOWN_DRAIN_MS=90001/);
+  assert.equal(renderTaskDefinition(withDrain(""), "core", image).containerDefinitions[0]!.stopTimeout, 60);
+  assert.throws(() => renderTaskDefinition(withDrain("soon"), "core", image), /SHUTDOWN_DRAIN_MS=soon/);
   const adopted: QmConfig = {
     ...config,
     aws: {
@@ -4262,6 +5120,8 @@ test("AWS renders adopted logGroup and stopTimeout pins; the defaults stay deriv
     "/ecs/legacy-core",
   );
   assert.equal(container.stopTimeout, 120);
+  const pinnedLongDrain: QmConfig = { ...adopted, env: withDrain("100000").env };
+  assert.equal(renderTaskDefinition(pinnedLongDrain, "core", image).containerDefinitions[0]!.stopTimeout, 120);
 });
 
 test("AWS doctor classifies an un-pushed secret store as pending, not drift", () => {
@@ -4310,4 +5170,899 @@ test("AWS doctor still fails a pushed secret store holding a placeholder value",
   assert.deepEqual(probe.pending, []);
   assert.equal(probe.failures.length, 1);
   assert.match(probe.failures[0]!, /CORE_SIGNING_SECRET: missing, placeholder, or insecure value/);
+});
+
+test("AWS private canary reaches core without a core ingress target and refuses missing current tasks", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-aws-private-canary-"));
+  writeFileSync(join(dir, "docker"), `#!/usr/bin/env node\nconsole.log("Digest: sha256:${"a".repeat(64)}");\n`);
+  chmodSync(join(dir, "docker"), 0o755);
+  const fake = statefulAws(dir, config);
+  const priorPath = process.env.PATH;
+  process.env.PATH = `${dir}:${priorPath}`;
+  try {
+    await awsUp(config, dir, { yes: true });
+    await awsCheckLive(config, { report: false });
+    assert.match(
+      readFileSync(fake.log, "utf8"),
+      /ecs list-tasks .*--service-name acme-core .*--desired-status RUNNING/,
+    );
+    assert.match(readFileSync(fake.log, "utf8"), /postdeploy-smoke\.ts.*http:\/\/10\.0\.1\.8:8080/);
+    const priorLarge = process.env.AWS_FAKE_LARGE_ROLLOUT;
+    process.env.AWS_FAKE_LARGE_ROLLOUT = "1";
+    try {
+      await awsCheckLive(config, { report: false });
+    } finally {
+      if (priorLarge === undefined) delete process.env.AWS_FAKE_LARGE_ROLLOUT;
+      else process.env.AWS_FAKE_LARGE_ROLLOUT = priorLarge;
+    }
+    assert.doesNotMatch(readFileSync(fake.log, "utf8"), /--no-paginate/);
+    for (const [flag, failure] of [
+      ["AWS_FAKE_NO_RUNNING_TASK", /no running tasks/],
+      ["AWS_FAKE_STALE_CORE", /no current running task/],
+    ] as const) {
+      const prior = process.env[flag];
+      process.env[flag] = "1";
+      try {
+        await assert.rejects(() => awsCheckLive(config, { report: false }), failure);
+      } finally {
+        if (prior === undefined) delete process.env[flag];
+        else process.env[flag] = prior;
+      }
+    }
+  } finally {
+    process.env.PATH = priorPath;
+    fake.restore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AWS layer GET and PUT bind the selected ALB while retaining API Host, TLS name, and signed path", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-aws-layer-target-"));
+  const fake = fakeAws(dir, "console.log('')");
+  const priorSecret = process.env.CORE_SIGNING_SECRET;
+  const priorAlb = process.env.AWS_FAKE_ALB_DNS;
+  process.env.CORE_SIGNING_SECRET = TEST_SECRET_VALUE;
+  process.env.AWS_FAKE_ALB_DNS = "inactive-stack.elb.example";
+  const calls: Array<{ url: URL; options: https.RequestOptions; body: string }> = [];
+  t.mock.method(https, "request", (url: URL, options: https.RequestOptions, callback: (response: unknown) => void) => {
+    const request = new EventEmitter() as EventEmitter & { end(body?: string): void };
+    request.end = (body = "") => {
+      calls.push({ url, options, body });
+      queueMicrotask(() => {
+        const response = Object.assign(new EventEmitter(), { statusCode: 307 });
+        callback(response);
+        response.emit("data", Buffer.from("redirect must not be followed"));
+        response.emit("end");
+      });
+    };
+    return request;
+  });
+  try {
+    const configured = {
+      ...config,
+      aws: { ...config.aws!, alb: "inactive-stack" },
+      apiUrl: "https://api.acme.example/base?revision=1",
+    };
+    for (const method of ["GET", "PUT"] as const) {
+      const body = method === "PUT" ? '{"contract":1}' : "";
+      const result = await awsDeploymentLayerTransport({ config: configured, configDir: dir, method, body });
+      assert.equal(result.status, 307);
+    }
+    assert.equal(calls.length, 2);
+    for (const { url, options, body } of calls) {
+      assert.equal(url.href, "https://api.acme.example/base/v1/deployment-layer?revision=1");
+      assert.equal(options.hostname, "inactive-stack.elb.example");
+      assert.equal(options.servername, "api.acme.example");
+      assert.notEqual(options.rejectUnauthorized, false);
+      assert.equal(options.agent, false);
+      assert.ok(options.signal instanceof AbortSignal);
+      const headers = options.headers as Record<string, string>;
+      assert.equal(headers.host, "api.acme.example");
+      assert.equal(
+        headers["x-signature"],
+        `v0=${createHmac("sha256", TEST_SECRET_VALUE).update(`v0:${headers["x-timestamp"]}:${options.method}\n${url.pathname}${url.search}\n${body}`).digest("hex")}`,
+      );
+    }
+    assert.match(readFileSync(fake.log, "utf8"), /describe-load-balancers --names inactive-stack/);
+  } finally {
+    t.mock.restoreAll();
+    fake.restore();
+    if (priorSecret === undefined) delete process.env.CORE_SIGNING_SECRET;
+    else process.env.CORE_SIGNING_SECRET = priorSecret;
+    if (priorAlb === undefined) delete process.env.AWS_FAKE_ALB_DNS;
+    else process.env.AWS_FAKE_ALB_DNS = priorAlb;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AWS layer transport uses the HTTPS front door when an HTTP ALB origin is configured", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-aws-layer-proxy-"));
+  const fake = fakeAws(dir, "console.log('')");
+  const priorSecret = process.env.CORE_SIGNING_SECRET;
+  const priorProtocol = process.env.AWS_FAKE_LISTENER_PROTOCOL;
+  const priorCloudFront = process.env.AWS_FAKE_CLOUDFRONT;
+  const distribution = {
+    DomainName: "test.cloudfront.net",
+    Status: "Deployed",
+    Enabled: true,
+    CacheBehaviors: { Quantity: 0 },
+    DefaultCacheBehavior: { TargetOriginId: "alb", MaxTTL: 0 },
+    Origins: {
+      Items: [
+        {
+          Id: "alb",
+          DomainName: "agent.acme.example",
+          OriginPath: "",
+          CustomOriginConfig: { OriginProtocolPolicy: "http-only", HTTPPort: 80 },
+        },
+      ],
+    },
+  };
+  const setDistribution = (value: unknown) => {
+    process.env.AWS_FAKE_CLOUDFRONT = JSON.stringify({ DistributionList: { Items: [value] } });
+  };
+  setDistribution(distribution);
+  process.env.AWS_FAKE_LISTENER_PROTOCOL = "HTTP";
+  process.env.CORE_SIGNING_SECRET = TEST_SECRET_VALUE;
+  const calls: Array<{ url: string; init: RequestInit }> = [];
+  t.mock.method(https, "request", () => {
+    throw new Error("must not dial the HTTP origin with TLS");
+  });
+  t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
+    calls.push({ url: url.href, init });
+    return new Response("applied", { status: 200 });
+  });
+  try {
+    const configured = {
+      ...config,
+      publicUrl: "https://test.cloudfront.net",
+      env: { ...config.env, core: { ...config.env.core, AWS_PUBLIC_ORIGIN_URL: "http://acme-qm.elb.example" } },
+    };
+    for (const method of ["GET", "PUT"] as const) {
+      const body = method === "PUT" ? '{"contract":1}' : "";
+      assert.equal(
+        (await awsDeploymentLayerTransport({ config: configured, configDir: dir, method, body })).status,
+        200,
+      );
+    }
+    assert.equal(calls.length, 2);
+    for (const { url, init } of calls) {
+      assert.equal(url, "https://test.cloudfront.net/v1/deployment-layer");
+      assert.equal(init.redirect, "error");
+      assert.ok(init.signal instanceof AbortSignal);
+      const headers = init.headers as Record<string, string>;
+      assert.equal(
+        headers["x-signature"],
+        `v0=${createHmac("sha256", TEST_SECRET_VALUE)
+          .update(`v0:${headers["x-timestamp"]}:${init.method}\n/v1/deployment-layer\n${init.body ?? ""}`)
+          .digest("hex")}`,
+      );
+    }
+    const fetchBeforeLimit = globalThis.fetch;
+    let cancelled = false;
+    globalThis.fetch = async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(" ".repeat(33)));
+          },
+          cancel() {
+            cancelled = true;
+          },
+        }),
+      );
+    try {
+      await assert.rejects(
+        awsCoreRequest(
+          configured,
+          new URL(configured.publicUrl),
+          {
+            method: "POST",
+            body: "{}",
+            redirect: "error",
+            signal: AbortSignal.timeout(1000),
+          },
+          32,
+        ),
+        /size limit/,
+      );
+      assert.equal(cancelled, true);
+    } finally {
+      globalThis.fetch = fetchBeforeLimit;
+    }
+    for (const invalid of [
+      { ...distribution, DomainName: "another.cloudfront.net" },
+      { ...distribution, Enabled: false },
+      { ...distribution, Status: "InProgress" },
+      { ...distribution, ContinuousDeploymentPolicyId: "staging-policy" },
+      { ...distribution, DomainName: "other.cloudfront.net", Aliases: { Items: ["test.cloudfront.net"] } },
+      { ...distribution, DefaultCacheBehavior: { TargetOriginId: "alb", MaxTTL: 60 } },
+      { ...distribution, DefaultCacheBehavior: { TargetOriginId: "alb", MaxTTL: 0, CachePolicyId: "managed" } },
+      { ...distribution, CacheBehaviors: { Quantity: 1 } },
+      { ...distribution, DefaultCacheBehavior: { TargetOriginId: "other", MaxTTL: 0 } },
+      {
+        ...distribution,
+        DefaultCacheBehavior: { TargetOriginId: "alb", MaxTTL: 0, FunctionAssociations: { Quantity: 1 } },
+      },
+      {
+        ...distribution,
+        DefaultCacheBehavior: { TargetOriginId: "alb", MaxTTL: 0, LambdaFunctionAssociations: { Quantity: 1 } },
+      },
+      ...[
+        { DomainName: "other-stack.elb.example" },
+        { OriginPath: "/prefix" },
+        { CustomOriginConfig: { OriginProtocolPolicy: "match-viewer", HTTPPort: 80 } },
+      ].map((change) => ({ ...distribution, Origins: { Items: [{ ...distribution.Origins.Items[0], ...change }] } })),
+    ]) {
+      setDistribution(invalid);
+      await assert.rejects(
+        () => awsDeploymentLayerTransport({ config: configured, configDir: dir, method: "PUT", body: "{}" }),
+        /routing directly to the selected ALB/,
+      );
+    }
+    assert.equal(calls.length, 2);
+  } finally {
+    if (priorCloudFront === undefined) delete process.env.AWS_FAKE_CLOUDFRONT;
+    else process.env.AWS_FAKE_CLOUDFRONT = priorCloudFront;
+    t.mock.restoreAll();
+    fake.restore();
+    if (priorSecret === undefined) delete process.env.CORE_SIGNING_SECRET;
+    else process.env.CORE_SIGNING_SECRET = priorSecret;
+    if (priorProtocol === undefined) delete process.env.AWS_FAKE_LISTENER_PROTOCOL;
+    else process.env.AWS_FAKE_LISTENER_PROTOCOL = priorProtocol;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AWS core transport bounds streamed TLS bodies and destroys oversized responses", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-aws-core-body-limit-"));
+  const fake = fakeAws(dir, "console.log('')");
+  let destroyed = false;
+  t.mock.method(https, "request", (_url: URL, _options: https.RequestOptions, callback: (value: unknown) => void) => {
+    const request = new EventEmitter() as EventEmitter & { end(): void };
+    request.end = () => {
+      const response = Object.assign(new EventEmitter(), {
+        statusCode: 200,
+        destroy(error: Error) {
+          destroyed = true;
+          response.emit("error", error);
+        },
+      });
+      callback(response);
+      response.emit("data", Buffer.from(" ".repeat(16)));
+      response.emit("data", Buffer.from(" ".repeat(17)));
+      response.emit("end");
+    };
+    return request;
+  });
+  try {
+    await assert.rejects(
+      awsCoreRequest(
+        config,
+        new URL(config.publicUrl),
+        {
+          method: "POST",
+          body: "{}",
+          signal: AbortSignal.timeout(1000),
+        },
+        32,
+      ),
+      /size limit/,
+    );
+    assert.equal(destroyed, true);
+  } finally {
+    t.mock.restoreAll();
+    fake.restore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AWS layer transport rejects invalid targets and propagates TLS and body failures without fallback", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-aws-layer-failure-"));
+  const fake = fakeAws(dir, "console.log('')");
+  const priorSecret = process.env.CORE_SIGNING_SECRET;
+  const priorAlb = process.env.AWS_FAKE_ALB_DNS;
+  process.env.CORE_SIGNING_SECRET = TEST_SECRET_VALUE;
+  let calls = 0;
+  let failBody = false;
+  t.mock.method(
+    https,
+    "request",
+    (_url: URL, _options: https.RequestOptions, callback: (response: unknown) => void) => {
+      calls++;
+      const request = new EventEmitter() as EventEmitter & { end(): void };
+      request.end = () =>
+        queueMicrotask(() => {
+          if (!failBody) request.emit("error", new Error("certificate verification failed"));
+          else {
+            const response = Object.assign(new EventEmitter(), { statusCode: 200 });
+            callback(response);
+            response.emit("data", Buffer.from("partial"));
+            response.emit("error", new Error("response aborted"));
+          }
+        });
+      return request;
+    },
+  );
+  const send = (configured = config) =>
+    awsDeploymentLayerTransport({ config: configured, configDir: dir, method: "GET", body: "" });
+  try {
+    process.env.AWS_FAKE_ALB_DNS = "invalid/target";
+    await assert.rejects(send, /ALB hostname is invalid/);
+    assert.equal(calls, 0);
+    await assert.rejects(() => send({ ...config, apiUrl: "http://api.acme.example" }), /must be HTTPS/);
+    assert.equal(calls, 0);
+    process.env.AWS_FAKE_ALB_DNS = "inactive-stack.elb.example";
+    await assert.rejects(send, /certificate verification failed/);
+    assert.equal(calls, 1);
+    failBody = true;
+    await assert.rejects(send, /response aborted/);
+    assert.equal(calls, 2);
+  } finally {
+    t.mock.restoreAll();
+    fake.restore();
+    if (priorSecret === undefined) delete process.env.CORE_SIGNING_SECRET;
+    else process.env.CORE_SIGNING_SECRET = priorSecret;
+    if (priorAlb === undefined) delete process.env.AWS_FAKE_ALB_DNS;
+    else process.env.AWS_FAKE_ALB_DNS = priorAlb;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AWS layer deadline aborts a native response body that never finishes", async (t) => {
+  const http = await import("node:http");
+  const controller = new AbortController();
+  t.mock.method(AbortSignal, "timeout", () => controller.signal);
+  const server = http.createServer((_request, response) => {
+    response.writeHead(200);
+    response.write("partial");
+    setTimeout(() => controller.abort(), 10);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const dir = mkdtempSync(join(tmpdir(), "qm-aws-layer-abort-"));
+  const fake = fakeAws(dir, "console.log('')");
+  const priorSecret = process.env.CORE_SIGNING_SECRET;
+  process.env.CORE_SIGNING_SECRET = TEST_SECRET_VALUE;
+  let calls = 0;
+  t.mock.method(
+    https,
+    "request",
+    (_url: URL, options: https.RequestOptions, callback: (response: import("node:http").IncomingMessage) => void) => {
+      calls++;
+      return http.request({ ...options, hostname: "127.0.0.1", port: address.port }, callback);
+    },
+  );
+  try {
+    await assert.rejects(
+      () => awsDeploymentLayerTransport({ config, configDir: dir, method: "GET", body: "" }),
+      /abort/i,
+    );
+    assert.equal(calls, 1);
+  } finally {
+    t.mock.restoreAll();
+    fake.restore();
+    if (priorSecret === undefined) delete process.env.CORE_SIGNING_SECRET;
+    else process.env.CORE_SIGNING_SECRET = priorSecret;
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("inactive AWS deploys return once prior tasks have exited, without waiting for ECS to complete the rollout", async () => {
+  const stopping = /core \(prior tasks are still stopping\)/;
+  const scenarios: Array<{
+    name: string;
+    inactive: boolean;
+    rollingTasks: NonNullable<Parameters<typeof statefulAws>[3]>["rollingTasks"];
+    rejects?: RegExp;
+  }> = [
+    { name: "prior tasks exit", inactive: true, rollingTasks: { retiringPolls: 3, targetHealthPolls: 4 } },
+    {
+      name: "prior task still stopping",
+      inactive: true,
+      rollingTasks: { retiringPolls: 1e9, retiring: 1 },
+      rejects: stopping,
+    },
+    {
+      name: "one new task unhealthy",
+      inactive: true,
+      rollingTasks: { retiringPolls: 0, health: ["HEALTHY", "UNHEALTHY"] },
+      rejects: stopping,
+    },
+    {
+      name: "new targets not yet healthy with no prior tasks",
+      inactive: true,
+      rollingTasks: { retiringPolls: 0, retiring: 0, targetHealthPolls: 1e9 },
+      rejects: stopping,
+    },
+    {
+      name: "task inventory unavailable",
+      inactive: true,
+      rollingTasks: { retiringPolls: 0, failInventory: true },
+      rejects: stopping,
+    },
+    { name: "active stack", inactive: false, rollingTasks: { retiringPolls: 0 }, rejects: stopping },
+  ];
+  const priorDeadline = process.env.QM_AWS_ROLLOUT_DEADLINE_MS;
+  try {
+    for (const scenario of scenarios) {
+      process.env.QM_AWS_ROLLOUT_DEADLINE_MS = scenario.rejects ? "800" : "15000";
+      const dir = mkdtempSync(join(tmpdir(), "qm-aws-inactive-exit-"));
+      const candidatePath = join(dir, "candidate.json");
+      writeFileSync(
+        candidatePath,
+        JSON.stringify({
+          contract: 1,
+          accountId: "123456789012",
+          region: "us-west-2",
+          label: "candidate-deadbeef",
+          images: { core: `123456789012.dkr.ecr.us-west-2.amazonaws.com/qm-core@sha256:${"a".repeat(64)}` },
+          imageProvenance: { core: { kind: "source-build", source: "checkout" } },
+          architectures: { core: "amd64" },
+        }),
+      );
+      const base = oneServiceConfig();
+      const single = {
+        ...base,
+        aws: { ...base.aws!, services: { core: { ...base.aws!.services.core!, desiredCount: 2 } } },
+      };
+      const fake = statefulAws(dir, single, {}, { rollingTasks: scenario.rollingTasks });
+      const priorAlb = process.env.AWS_FAKE_ALB_DNS;
+      if (scenario.inactive) process.env.AWS_FAKE_ALB_DNS = "192.0.2.1";
+      try {
+        const deploy = awsUp(single, dir, { yes: true, candidate: candidatePath, inactive: scenario.inactive });
+        if (scenario.rejects) {
+          await assert.rejects(deploy, scenario.rejects, scenario.name);
+          continue;
+        }
+        await deploy;
+        const state = JSON.parse(readFileSync(fake.state, "utf8"));
+        assert.equal(state.retiringPolls, 0, scenario.name);
+        assert.equal(state.targetHealthPolls, 0, scenario.name);
+        const service = state.services[single.aws.services.core.ecsService];
+        const manifest = JSON.parse(
+          state.dynamo[`deployment/manifest/${state.dynamo["deployment/current"].manifestId.S}`].manifest.S,
+        );
+        assert.equal(manifest.tasks.core, service.taskDefinition, scenario.name);
+        assert.notEqual(service.taskDefinition, service.previousTaskDefinition, scenario.name);
+        const calls = readFileSync(fake.log, "utf8");
+        assert.ok(
+          calls.lastIndexOf("dynamodb delete-item") > calls.lastIndexOf("dynamodb transact-write-items"),
+          scenario.name,
+        );
+      } finally {
+        if (priorAlb === undefined) delete process.env.AWS_FAKE_ALB_DNS;
+        else process.env.AWS_FAKE_ALB_DNS = priorAlb;
+        fake.restore();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  } finally {
+    if (priorDeadline === undefined) delete process.env.QM_AWS_ROLLOUT_DEADLINE_MS;
+    else process.env.QM_AWS_ROLLOUT_DEADLINE_MS = priorDeadline;
+  }
+});
+
+test("shared deployment state isolates company manifests and leases without mutating candidate images", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-aws-inactive-candidate-"));
+  const candidatePath = join(dir, "candidate.json");
+  writeFileSync(
+    candidatePath,
+    JSON.stringify({
+      contract: 1,
+      accountId: "123456789012",
+      region: "us-west-2",
+      label: "candidate-deadbeef",
+      images: {
+        core: `123456789012.dkr.ecr.us-west-2.amazonaws.com/qm-core@sha256:${"a".repeat(64)}`,
+      },
+      imageProvenance: { core: { kind: "source-build", source: "checkout" } },
+      architectures: { core: "amd64" },
+    }),
+  );
+  const single = oneServiceConfig();
+  single.aws!.deploymentState = { table: "fleet-deploy-locks", namespace: "acme" };
+  const fake = statefulAws(dir, single);
+  const prior = process.env.AWS_FAKE_ALB_DNS;
+  process.env.AWS_FAKE_ALB_DNS = "192.0.2.1";
+  try {
+    await awsUp(single, dir, { yes: true, candidate: candidatePath, inactive: true });
+    assert.match(readFileSync(fake.log, "utf8"), /ecs update-service/);
+    const first = JSON.parse(readFileSync(fake.state, "utf8"));
+    const pointer = first.dynamo["acme/deployment/current"].manifestId.S;
+    assert.ok(first.dynamo[`acme/deployment/manifest/${pointer}`]);
+    assert.ok(first.dynamo["acme/deployment/label/" + single.aws!.imageLabel]);
+    assert.equal(first.dynamo["deployment/current"], undefined);
+    assert.doesNotMatch(readFileSync(fake.log, "utf8"), /ecr put-image|ecr batch-delete-image/);
+    single.aws!.deploymentState.namespace = "second";
+    await awsUp(single, dir, { yes: true, candidate: candidatePath, inactive: true });
+    const second = JSON.parse(readFileSync(fake.state, "utf8"));
+    assert.equal(second.dynamo["acme/deployment/current"].manifestId.S, pointer);
+    assert.notEqual(second.dynamo["second/deployment/current"].manifestId.S, pointer);
+    const calls = readFileSync(fake.log, "utf8");
+    assert.match(calls, /"S":"acme\/deploy"/);
+    assert.match(calls, /"S":"second\/deploy"/);
+  } finally {
+    if (prior === undefined) delete process.env.AWS_FAKE_ALB_DNS;
+    else process.env.AWS_FAKE_ALB_DNS = prior;
+    fake.restore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("shared ALB validates company routes while rejecting sibling overlap", () => {
+  const company = { ...config, aws: { ...config.aws!, sharedAlb: true, alb: "shared" } };
+  const primary = targetGroupArn(awsTargetGroupName(config, "core-public"));
+  const services = new Map([["core", { loadBalancers: frontDoorAttachments({ blueGreen: true }) }]]);
+  const hostname = new URL(company.publicUrl).hostname;
+  for (const variant of [
+    "valid",
+    "same-host",
+    "wildcard",
+    "own-target",
+    "wrong-host",
+    "apps",
+    "apps-missing",
+    "apps-wrong",
+    "sibling-apps",
+  ]) {
+    const appDomain = `apps.${hostname}`;
+    const selected = variant.startsWith("apps")
+      ? {
+          ...company,
+          env: {
+            ...company.env,
+            core: { ...company.env.core, DEPLOY_APPS_DOMAIN: appDomain, PORTAL_APPS_DOMAIN: appDomain },
+          },
+        }
+      : company;
+    const dir = mkdtempSync(join(tmpdir(), "qm-shared-alb-"));
+    const fake = fakeAws(dir, "", {
+      blueGreen: true,
+      sharedHost: variant === "wrong-host" ? "wrong.example" : hostname,
+      ...(variant === "apps" ? { sharedAppsHost: `*.${appDomain}` } : {}),
+      ...(variant === "apps-wrong" ? { sharedAppsHost: `*.wrong.${hostname}` } : {}),
+      ...(variant === "sibling-apps" ? { siblingAppsHost: "*.apps.other.example" } : {}),
+      siblingHost:
+        ({ "same-host": hostname, wildcard: "*.example" } as Record<string, string>)[variant] ?? "other.example",
+      siblingOwnTarget: variant === "own-target",
+    });
+    try {
+      if (["valid", "apps", "sibling-apps"].includes(variant))
+        assert.equal(assertAwsPublicRouting(selected, services).get("core-public"), primary);
+      else assert.throws(() => assertAwsPublicRouting(selected, services), /shared ALB/);
+      assert.throws(
+        () => assertAwsPublicRouting({ ...company, aws: { ...company.aws, sharedAlb: false } }, services),
+        /unknown services/,
+      );
+    } finally {
+      fake.restore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("shared ALB finds the front door's target group through core's targetGroup", () => {
+  const company = { ...config, aws: { ...config.aws!, sharedAlb: true, alb: "shared" } };
+  const door = { blueGreen: true, frontDoorTargetGroup: "acme-portal-tg" };
+  const services = new Map([["core", { loadBalancers: frontDoorAttachments(door) }]]);
+  const dir = mkdtempSync(join(tmpdir(), "qm-shared-alb-named-"));
+  const fake = fakeAws(dir, "", {
+    ...door,
+    sharedHost: new URL(company.publicUrl).hostname,
+    siblingHost: "other.example",
+  });
+  try {
+    assert.equal(
+      assertAwsPublicRouting(
+        {
+          ...company,
+          aws: {
+            ...company.aws,
+            services: {
+              ...company.aws.services,
+              core: { ...company.aws.services.core!, targetGroup: "acme-portal-tg" },
+            },
+          },
+        },
+        services,
+      ).get("core-public"),
+      targetGroupArn("acme-portal-tg"),
+    );
+    assert.throws(() => assertAwsPublicRouting(company, services), /target group for core-public is missing/);
+  } finally {
+    fake.restore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+for (const shared of [false, true]) {
+  test(`AWS doctor checks ${shared ? "shared" : "dedicated"} discovery through ECS registrations`, () => {
+    const dir = mkdtempSync(join(tmpdir(), "qm-aws-discovery-"));
+    const namespace = shared ? "shared.internal" : "acme.internal";
+    const discoveryName = shared ? "acme-core" : "core";
+    const arn = "arn:aws:servicediscovery:us-west-2:123456789012:namespace/ns-shared";
+    const fake = fakeAws(
+      dir,
+      `
+if (a.includes("list-namespaces")) console.log(JSON.stringify({Namespaces:[{Id:"ns-shared",Name:${JSON.stringify(namespace)},Arn:${JSON.stringify(arn)}}]}));
+else if (a.includes("list-services")) console.log(JSON.stringify({Services:[{Name:${JSON.stringify(discoveryName)},Arn:"arn:registration"}]}));
+else console.log("");`,
+    );
+    try {
+      const endpoint = {
+        portName: "core",
+        discoveryName,
+        clientAliases: [{ dnsName: "core.acme.internal", port: 8080 }],
+      };
+      const connect = { enabled: true, namespace: arn, services: [endpoint] };
+      const services = new Map([
+        ["core", { deployments: [{ status: "PRIMARY", serviceConnectConfiguration: connect }] }],
+      ]);
+      assert.doesNotThrow(() => assertAwsServiceDiscovery(oneServiceConfig(), services));
+      endpoint.clientAliases[0]!.dnsName = "core.other.internal";
+      assert.throws(() => assertAwsServiceDiscovery(oneServiceConfig(), services), /client alias/);
+      endpoint.clientAliases[0]!.dnsName = "core.acme.internal";
+      endpoint.discoveryName = "missing";
+      assert.throws(() => assertAwsServiceDiscovery(oneServiceConfig(), services), /is missing from/);
+      endpoint.discoveryName = discoveryName;
+      connect.namespace = "missing.internal";
+      assert.throws(() => assertAwsServiceDiscovery(oneServiceConfig(), services), /missing Cloud Map namespace/);
+      assert.match(readFileSync(fake.log, "utf8"), /Values=ns-shared/);
+    } finally {
+      fake.restore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+for (const mode of ["success", "migration-failure", "update-failure", "write-failure"] as const) {
+  test(`AWS candidate deployment progress receipt: ${mode}`, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "qm-aws-progress-"));
+    const progressFile = join(dir, "progress.json");
+    const candidatePath = join(dir, "candidate.json");
+    const single = mode === "success" ? twoServiceConfig() : oneServiceConfig();
+    writeFileSync(
+      candidatePath,
+      JSON.stringify({
+        contract: 1,
+        accountId: "123456789012",
+        region: "us-west-2",
+        label: "candidate-progress",
+        images: Object.fromEntries(
+          Object.keys(single.aws!.services).map((name) => [
+            name,
+            `123456789012.dkr.ecr.us-west-2.amazonaws.com/${single.aws!.services[name]!.ecrRepository}@sha256:${"a".repeat(64)}`,
+          ]),
+        ),
+        imageProvenance: Object.fromEntries(
+          Object.keys(single.aws!.services).map((name) => [name, { kind: "source-build", source: "checkout" }]),
+        ),
+        architectures: Object.fromEntries(Object.keys(single.aws!.services).map((name) => [name, "amd64"])),
+      }),
+    );
+    const fake = statefulAws(
+      dir,
+      single,
+      {},
+      {
+        progressFile,
+        migrationExitCode: mode === "migration-failure" ? 1 : 0,
+        failFirstUpdateAfterMutation: mode === "update-failure",
+        sabotageProgress: mode === "write-failure",
+      },
+    );
+    const priorFile = process.env.QM_DEPLOY_PROGRESS_FILE;
+    const priorToken = process.env.QM_DEPLOY_PROGRESS_TOKEN;
+    process.env.QM_DEPLOY_PROGRESS_FILE = progressFile;
+    process.env.QM_DEPLOY_PROGRESS_TOKEN = "attempt-unique-token";
+    try {
+      const deploy = () => awsUp(single, dir, { yes: true, candidate: candidatePath });
+      if (mode === "migration-failure" || mode === "update-failure") {
+        await assert.rejects(deploy);
+        assert.equal(existsSync(progressFile), false);
+      } else {
+        await deploy();
+        const samples = readFileSync(progressFile + ".samples", "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line));
+        const update = samples.findLastIndex((sample) => sample.args.includes("update-service"));
+        assert.ok(update >= 0);
+        assert.ok(samples.slice(0, update + 1).every((sample) => !sample.published));
+        if (mode === "success") {
+          assert.equal(samples[update + 1].published, true);
+          const state = JSON.parse(readFileSync(fake.state, "utf8"));
+          assert.deepEqual(JSON.parse(readFileSync(progressFile, "utf8")), {
+            phase: "monitoring",
+            token: "attempt-unique-token",
+            orgId: single.orgId,
+            targets: Object.fromEntries(
+              Object.keys(single.aws!.services).map((name) => [name, state.services[`acme-${name}`].taskDefinition]),
+            ),
+          });
+          assert.equal(statSync(progressFile).mode & 0o777, 0o600);
+          writeFileSync(fake.log, "");
+          await assert.rejects(deploy, /must not already exist/);
+          assert.equal(readFileSync(fake.log, "utf8"), "");
+          rmSync(progressFile);
+          await deploy();
+          assert.doesNotMatch(readFileSync(fake.log, "utf8"), /ecs update-service/);
+          assert.equal(JSON.parse(readFileSync(progressFile, "utf8")).token, "attempt-unique-token");
+        } else {
+          assert.ok(statSync(progressFile).isDirectory());
+        }
+      }
+    } finally {
+      if (priorFile === undefined) delete process.env.QM_DEPLOY_PROGRESS_FILE;
+      else process.env.QM_DEPLOY_PROGRESS_FILE = priorFile;
+      if (priorToken === undefined) delete process.env.QM_DEPLOY_PROGRESS_TOKEN;
+      else process.env.QM_DEPLOY_PROGRESS_TOKEN = priorToken;
+      fake.restore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+test("AWS deployment progress rejects invalid options before AWS calls", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-aws-progress-validation-"));
+  const fake = fakeAws(dir, "");
+  const priorFile = process.env.QM_DEPLOY_PROGRESS_FILE;
+  const priorToken = process.env.QM_DEPLOY_PROGRESS_TOKEN;
+  try {
+    for (const [file, token] of [
+      ["relative.json", "attempt"],
+      [join(dir, "receipt.json"), ""],
+      ["", "attempt"],
+    ]) {
+      process.env.QM_DEPLOY_PROGRESS_FILE = file;
+      process.env.QM_DEPLOY_PROGRESS_TOKEN = token;
+      await assert.rejects(
+        () => awsUp(oneServiceConfig(), dir, { yes: true, candidate: "candidate.json" }),
+        /deployment progress requires/,
+      );
+    }
+    process.env.QM_DEPLOY_PROGRESS_FILE = join(dir, "receipt.json");
+    process.env.QM_DEPLOY_PROGRESS_TOKEN = "attempt";
+    await assert.rejects(() => awsUp(oneServiceConfig(), dir, { yes: true }), /deployment progress requires/);
+    assert.equal(readFileSync(fake.log, "utf8"), "");
+  } finally {
+    if (priorFile === undefined) delete process.env.QM_DEPLOY_PROGRESS_FILE;
+    else process.env.QM_DEPLOY_PROGRESS_FILE = priorFile;
+    if (priorToken === undefined) delete process.env.QM_DEPLOY_PROGRESS_TOKEN;
+    else process.env.QM_DEPLOY_PROGRESS_TOKEN = priorToken;
+    fake.restore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("controlled AWS stacks allocate identities, verify the running stack in place, and hand over by task replacement", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-controlled-background-"));
+  const dockerBin = join(dir, "docker");
+  writeFileSync(dockerBin, `#!/usr/bin/env node\nconsole.log("Digest: sha256:${"a".repeat(64)}");\n`);
+  chmodSync(dockerBin, 0o755);
+  const base = oneServiceConfig();
+  const single: QmConfig = {
+    ...base,
+    env: { ...base.env, core: { ...base.env.core, BACKGROUND_WORK_ENABLED: "1" } },
+    aws: { ...base.aws!, backgroundWorkControl: true },
+  };
+  const fake = statefulAws(dir, single);
+  const priorPath = process.env.PATH;
+  process.env.PATH = `${dir}:${priorPath}`;
+  const current = () => {
+    const persisted = JSON.parse(readFileSync(fake.state, "utf8"));
+    return JSON.parse(
+      persisted.dynamo[`deployment/manifest/${persisted.dynamo["deployment/current"].manifestId.S}`].manifest.S,
+    );
+  };
+  const fetchLayer = globalThis.fetch;
+  try {
+    await awsUp(single, dir, { yes: true });
+    const manifest = current();
+    assert.match(manifest.backgroundDeploymentId, /^acme-core:[0-9a-f-]{36}$/);
+    let smokeCalls = 0;
+    let smokeFailure = false;
+    globalThis.fetch = async (url, init) => {
+      if (!String(url).includes("/v1/deployment/live-session")) return fetchLayer(url, init);
+      smokeCalls++;
+      const body = String(init?.body ?? "");
+      const request = JSON.parse(body);
+      const headers = new Headers(init?.headers);
+      assert.equal(headers.get("authorization"), "Bearer separate-control-secret-value-0000000000");
+      assert.equal(
+        headers.get("x-signature"),
+        `v0=${createHmac("sha256", TEST_SECRET_VALUE)
+          .update(`v0:${headers.get("x-timestamp")}:POST\n/v1/deployment/live-session\n${body}`)
+          .digest("hex")}`,
+      );
+      assert.deepEqual(request, {
+        requestId: request.requestId,
+        expectedDeploymentId: current().backgroundDeploymentId,
+      });
+      assert.ok(init?.signal instanceof AbortSignal);
+      if (smokeFailure) throw new Error("disconnected with a sensitive credential");
+      return new Response(
+        ` \n\n${JSON.stringify({ ok: true, requestId: request.requestId, deploymentId: request.expectedDeploymentId })}\n`,
+      );
+    };
+    writeFileSync(fake.log, "");
+    await awsCheckLive(single, { configDir: dir, report: false });
+    assert.equal(smokeCalls, 1);
+    assert.doesNotMatch(readFileSync(fake.log, "utf8"), /ecs run-task/);
+    smokeFailure = true;
+    await assert.rejects(awsCheckLive(single, { configDir: dir, report: false }), /unconfirmed/);
+    assert.equal(smokeCalls, 2);
+    assert.doesNotMatch(readFileSync(fake.log, "utf8"), /ecs run-task/);
+    smokeFailure = false;
+
+    await awsUp(single, dir, { yes: true, restart: ["core"] });
+    const replacement = current();
+    assert.notEqual(replacement.backgroundDeploymentId, manifest.backgroundDeploymentId);
+    assert.notEqual(replacement.tasks.core, manifest.tasks.core);
+    const controlEnv = join(dir, "control.env");
+    writeFileSync(
+      controlEnv,
+      computedSecrets(single)
+        .filter((secret) => secret.managedBy !== "terraform")
+        .map(
+          (secret) =>
+            `${secret.name}=${secret.name === "DEPLOYMENT_CONTROL_SECRET" ? "new-control-secret".repeat(3) : TEST_SECRET_VALUE}`,
+        )
+        .join("\n"),
+    );
+    writeFileSync(fake.log, "");
+    await assert.rejects(awsSecretsPush(single, dir, controlEnv), /cannot be rotated/);
+    assert.doesNotMatch(readFileSync(fake.log, "utf8"), /put-secret-value|ecs update-service/);
+    await awsRollback(single, manifest.id);
+    const rolledBack = JSON.parse(readFileSync(fake.state, "utf8"));
+    assert.equal(rolledBack.dynamo["deployment/current"].manifestId.S, manifest.id);
+    assert.equal(rolledBack.services["acme-core"].taskDefinition, manifest.tasks.core);
+
+    await awsSetBackgroundWork(single, dir, false);
+    const demoted = current();
+    assert.equal(demoted.backgroundDeploymentId, manifest.backgroundDeploymentId);
+    assert.notEqual(demoted.tasks.core, manifest.tasks.core);
+    const demotedCore = JSON.parse(readFileSync(fake.state, "utf8")).definitions[
+      demoted.tasks.core
+    ].containerDefinitions.find((container: { name: string }) => container.name === "core");
+    assert.equal(
+      demotedCore.environment.find((entry: { name: string }) => entry.name === "BACKGROUND_WORK_ENABLED").value,
+      "0",
+    );
+
+    await awsSetBackgroundWork(single, dir, true);
+    const reactivated = current();
+    assert.match(reactivated.backgroundDeploymentId, /^acme-core:[0-9a-f-]{36}$/);
+    assert.notEqual(
+      reactivated.backgroundDeploymentId,
+      manifest.backgroundDeploymentId,
+      "turning background work back on starts a deployment newer than any other",
+    );
+    const reactivatedCore = JSON.parse(readFileSync(fake.state, "utf8")).definitions[
+      reactivated.tasks.core
+    ].containerDefinitions.find((container: { name: string }) => container.name === "core");
+    assert.equal(
+      reactivatedCore.environment.find((entry: { name: string }) => entry.name === "BACKGROUND_DEPLOYMENT_ID").value,
+      reactivated.backgroundDeploymentId,
+    );
+
+    const inactive: QmConfig = {
+      ...single,
+      env: { ...single.env, core: { ...single.env.core, BACKGROUND_WORK_ENABLED: "0" } },
+    };
+    await awsUp(inactive, dir, { yes: true });
+    writeFileSync(fake.log, "");
+    await awsCheckLive(inactive, { configDir: dir, report: false });
+    assert.equal(smokeCalls, 2);
+    assert.match(readFileSync(fake.log, "utf8"), /ecs run-task/);
+  } finally {
+    globalThis.fetch = fetchLayer;
+    process.env.PATH = priorPath;
+    fake.restore();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

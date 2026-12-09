@@ -2,21 +2,27 @@ import type {
   DeliveryProvenance,
   Destination,
   Principal,
-  RecipientConsent,
   ScopeId,
+  TurnOrigin,
   TurnRequest,
   TurnResult,
 } from "../types.ts";
-import { parseScopeId } from "../types.ts";
+import type { CronScript } from "./types.ts";
+import { actsAsScope, parseScopeId, wornOn } from "../types.ts";
 import type { IdentityService } from "../identity/identity-service.ts";
 import type { DeliveryStore } from "../delivery/delivery-store.ts";
 import type { IdempotencyStore } from "../idempotency/idempotency-store.ts";
-import { turnModelOptions } from "../core/turn-options.ts";
-import { principalDestination, reachEnqueue } from "../reach/reach.ts";
-import { consentRequiredRecipient, recipientConsentSatisfied } from "./trigger-store.ts";
+import { turnModelOptions } from "../agent/runtime-choice.ts";
+import { userFacingFailureClause } from "../core/failure-copy.ts";
+import { releasesQuarantinedContent } from "../core/orchestrator/approvals.ts";
+import { TransientTurnFailure } from "../core/turn-error.ts";
+import { reachEnqueue } from "../reach/reach.ts";
 import { isVisible, type VisibilityDirectory } from "../directory/visibility.ts";
+import type { DirectoryMember, DirectoryStore, RecipientResolution } from "../directory/directory-store.ts";
 import { samePerson } from "../directory/person.ts";
 import type { CurrentScopeMembers } from "../resolution/scope-membership.ts";
+import { isProjectGroupRef } from "../projects/project-store.ts";
+import { reportFailureAs, swallowAs } from "../util/errors.ts";
 
 const MEMBERSHIP_SKIP_NOTE = "the acting person is no longer a member of this trigger's home scope — run skipped";
 const UNKNOWN_HOME_SKIP_NOTE =
@@ -29,63 +35,78 @@ export interface TriggerDeps {
   run: (req: TurnRequest) => Promise<TurnResult>;
   currentScopeMembers?: CurrentScopeMembers;
   directory?: VisibilityDirectory & {
-    get(principalId: string): Promise<{ displayName: string } | null>;
+    get(principalId: string): Promise<{ displayName: string; principalId?: string; slackId?: string } | null>;
     channelPrivacy?(channelId: string): Promise<boolean | undefined>;
     groupMembership?(groupId: string, principalId: string): Promise<boolean | undefined>;
+    conversationMembers?: DirectoryStore["conversationMembers"];
   };
-  sessions?: { listByParticipant(principalId: string): Promise<readonly { scopeId: ScopeId }[]> };
+  sessions?: { participantScopes(principalId: string): Promise<readonly { scopeId: ScopeId }[]> };
+  resolveRecipient?: (query: string) => Promise<RecipientResolution>;
 }
 
-export interface TriggerSpec {
+export interface TriggerSpec extends Pick<
+  TurnRequest,
+  | "model"
+  | "fastMode"
+  | "attachments"
+  | "infrequentCron"
+  | "modelAccount"
+  | "memoryNotebookOnly"
+  | "botActor"
+  | "approval"
+  | "displayText"
+> {
+  runtime?: import("../agent/agent.ts").RuntimeChoice | null;
+  title?: string;
+  sourceId?: string;
   owner: string;
   ownerScopeId: ScopeId;
-  input: string;
+  input: string | ((homeRoster: DirectoryMember[] | undefined) => string);
   securityScreenData?: string;
   fireKey: string;
   surface: string;
   destination?: Destination;
   message?: string;
   threadRef?: string;
-  runAs?: "owner" | "scopeFloor" | "scopeShared";
-  unattendedGrants?: string[];
-  members?: Principal[];
-  recipientConsent?: RecipientConsent;
-  recipientConsentRequired?: boolean;
+  personaId?: string;
+  cronScript?: CronScript;
+  cronScriptTrial?: boolean;
   shadow?: boolean;
   thinkingLevel?: string;
   readOnly?: boolean;
   turnWallClockMs?: number;
   errorNotice?: (noteOrStatus: string) => string;
+  redrivesHandOff?: boolean;
+  onClaimed?: () => Promise<void>;
 }
 
 export interface TriggerOutcome {
   authzFailed: boolean;
+  ownerLeft?: boolean;
   ran: boolean;
+  inFlight?: true;
   status?: TurnResult["status"];
+  errorCode?: string;
   note?: string;
+  userNote?: string;
   reply?: string;
   sessionId?: string;
+  heldForApproval?: true;
 }
 
 function isTriggerFailure(outcome: TriggerOutcome): boolean {
-  return outcome.ran && outcome.status !== undefined && outcome.status !== "ok" && outcome.status !== "silent";
+  return (
+    outcome.ran &&
+    outcome.status !== undefined &&
+    outcome.status !== "ok" &&
+    outcome.status !== "silent" &&
+    outcome.status !== "pending_approval"
+  );
 }
 
-const NO_UPDATE_SENTINEL = "[no-update]";
-const SILENT_POLL_MARKERS = new Set([NO_UPDATE_SENTINEL, "no_reply", "[silent]"]);
-
-const POLL_SURFACES = new Set(["cron", "monitor"]);
-export const isPollSurface = (surface: string): boolean => POLL_SURFACES.has(surface);
-
-export function isSilentPollReply(reply: string): boolean {
-  const finalLine = reply
-    .trimEnd()
-    .split(/\r?\n/)
-    .findLast((line) => line.trim() !== "")
-    ?.trim()
-    .toLowerCase();
-  return finalLine === undefined || SILENT_POLL_MARKERS.has(finalLine);
-}
+const POLL_SURFACES = new Set(["cron", "webhook", "monitor"]);
+export const firedByPoll = (turn: { origin?: Pick<TurnOrigin, "kind">; surface?: string }): boolean =>
+  turn.origin?.kind === "automation" && !!turn.surface && POLL_SURFACES.has(turn.surface);
 
 function deliveryProvenance(spec: TriggerSpec, threadRef: string, res?: TurnResult): DeliveryProvenance {
   return {
@@ -94,6 +115,8 @@ function deliveryProvenance(spec: TriggerSpec, threadRef: string, res?: TurnResu
     fireKey: spec.fireKey,
     sourceScopeId: spec.ownerScopeId,
     sourceThreadRef: threadRef,
+    ...(spec.title ? { sourceTitle: spec.title } : {}),
+    ...(spec.sourceId ? { sourceId: spec.sourceId } : {}),
     ...(res?.sessionId ? { sourceSessionId: res.sessionId } : {}),
     ...(res?.sourceUserSeq !== undefined ? { sourceUserSeq: res.sourceUserSeq } : {}),
     ...(res?.sourceAssistantEntrySeq !== undefined ? { sourceAssistantEntrySeq: res.sourceAssistantEntrySeq } : {}),
@@ -107,8 +130,8 @@ async function relayAttribution(deps: TriggerDeps, spec: TriggerSpec): Promise<s
 }
 
 async function participatesInScope(deps: TriggerDeps, actorId: string, scope: ScopeId): Promise<boolean> {
-  const sessions = await deps.sessions?.listByParticipant(actorId).catch(() => []);
-  return sessions?.some((s) => s.scopeId === scope) === true;
+  const scopes = await deps.sessions?.participantScopes(actorId).catch(swallowAs("trigger: participant scopes", []));
+  return scopes?.some((s) => s.scopeId === scope) === true;
 }
 
 async function actorMayReadScope(
@@ -125,13 +148,9 @@ async function actorMayReadScope(
     return kind !== "group" && kind !== "channel" ? { ok: true } : { ok: false, note: MEMBERSHIP_SKIP_NOTE };
   if (kind === "group") {
     if (await isVisible(deps.directory, actorId, { kind: "group", groupId: ref })) return { ok: true };
-    if (snapshotGap) {
-      if (await participatesInScope(deps, actorId, scope)) return { ok: true };
-      return { ok: false, note: UNKNOWN_HOME_SKIP_NOTE };
-    }
     const known = await deps.directory.groupMembership?.(ref, actorId).catch(() => undefined);
     if (known === undefined && (await participatesInScope(deps, actorId, scope))) return { ok: true };
-    return { ok: false, note: MEMBERSHIP_SKIP_NOTE };
+    return { ok: false, note: snapshotGap && known === undefined ? UNKNOWN_HOME_SKIP_NOTE : MEMBERSHIP_SKIP_NOTE };
   }
   if (kind !== "channel") return { ok: true };
   const isPrivate = await deps.directory.channelPrivacy?.(ref);
@@ -157,49 +176,82 @@ export async function destinationVisible(
     return isVisible(deps.directory, actorId, { kind: "channel", channelId: id });
   }
   if (destination.type === "group") return isVisible(deps.directory, actorId, { kind: "group", groupId: id });
-  return true;
+  if (destination.type !== "principal" || samePerson(destination.target, actorId) || !deps.resolveRecipient)
+    return true;
+  const recipient = await deps.resolveRecipient(destination.target);
+  return (
+    recipient.kind === "one" &&
+    (samePerson(recipient.member.principalId, destination.target) || recipient.member.slackId === destination.target)
+  );
+}
+
+const SCHEDULED_SURFACES = new Set(["cron", "loop", "keychain-ask"]);
+
+function homeRoster(
+  kind: string | null,
+  ref: string,
+  isPrivate: boolean | undefined,
+  roster: DirectoryMember[] | undefined,
+  currentMembers: Principal[] | undefined,
+): string[][] | undefined {
+  if (kind === "channel" && isPrivate !== true) return undefined;
+  const ids =
+    roster?.map((m) => [m.principalId, ...(m.slackId ? [m.slackId] : [])]) ??
+    (kind === "group" && isProjectGroupRef(ref) ? currentMembers?.map((m) => [m.id]) : undefined);
+  return ids?.length ? ids : undefined;
+}
+
+export function ownerPersona(ownerScopeId: ScopeId): Pick<TriggerSpec, "personaId"> {
+  const { kind, ref } = parseScopeId(ownerScopeId);
+  return kind === "persona" ? { personaId: ref } : {};
 }
 
 export async function runTrigger(deps: TriggerDeps, spec: TriggerSpec): Promise<TriggerOutcome> {
   await deps.identity.refresh();
-  const isScopeFloor = spec.runAs === "scopeFloor";
-  const isScopeShared = spec.runAs === "scopeShared";
+  const runsAsScope = actsAsScope(spec.owner, spec.ownerScopeId);
+  const scheduled = SCHEDULED_SURFACES.has(spec.surface);
   const currentMembers = await deps.currentScopeMembers?.(spec.ownerScopeId);
-  const members = currentMembers ?? spec.members ?? [];
-  let actorId = spec.owner;
-  if (isScopeFloor) {
-    const internalMembers = members.filter(
-      (m) => m.type === "internal" && deps.identity.classify(m.id).type === "internal",
-    );
-    if (internalMembers.length === 0) {
-      return { authzFailed: true, ran: false, note: "scopeFloor cron has no internal members left" };
-    }
-    if (!internalMembers.some((m) => samePerson(m.id, spec.owner))) actorId = internalMembers[0]!.id;
-  } else {
-    const owner = deps.identity.classify(spec.owner);
-    if (owner.type !== "internal") {
-      return { authzFailed: true, ran: false, note: "owner is no longer an internal principal" };
-    }
-    if (isScopeShared && currentMembers && !currentMembers.some((member) => samePerson(member.id, spec.owner))) {
-      return { authzFailed: true, ran: false, note: "scopeShared owner is no longer a current scope member" };
-    }
+  const actorId = spec.owner;
+  if (!runsAsScope && deps.identity.classify(spec.owner).type !== "internal") {
+    return { authzFailed: true, ran: false, note: "owner is no longer an internal principal" };
   }
-
   const audience =
-    (isScopeFloor || isScopeShared) && members.length
-      ? members.map((m) => ({ externalId: m.id, ...(m.teamIds ? { teamIds: m.teamIds } : {}) }))
+    runsAsScope && currentMembers?.length
+      ? currentMembers.map((m) => ({ externalId: m.id, ...(m.teamIds ? { teamIds: m.teamIds } : {}) }))
       : undefined;
   const { kind: ownerKind, ref: ownerRef } = parseScopeId(spec.ownerScopeId);
   const threadRef = spec.threadRef ?? spec.fireKey;
   let conversation: TurnRequest["conversation"] = { kind: "dm", threadRef };
-  if (ownerKind === "channel") {
-    conversation = { kind: "channel", channelRef: ownerRef, threadRef, ...(audience ? { audience } : {}) };
-  } else if (ownerKind === "group") {
-    conversation = { kind: "group", channelRef: ownerRef, threadRef, ...(audience ? { audience } : {}) };
+  let roster: DirectoryMember[] | undefined;
+  let isPrivate: boolean | undefined;
+  if (ownerKind === "channel" || ownerKind === "group") {
+    roster = await deps.directory
+      ?.conversationMembers?.(ownerKind, ownerRef)
+      .catch(reportFailureAs("trigger home roster", undefined));
+    isPrivate =
+      ownerKind === "channel"
+        ? await deps.directory?.channelPrivacy?.(ownerRef).catch(reportFailureAs("trigger home privacy", undefined))
+        : undefined;
+    conversation = {
+      kind: ownerKind,
+      channelRef: ownerRef,
+      threadRef,
+      ...(isPrivate !== undefined ? { isPrivate } : {}),
+      ...(audience ? { audience } : {}),
+      ...(roster ? { publishMembers: roster.map((m) => ({ externalId: m.principalId })) } : {}),
+    };
   }
 
+  const members = runsAsScope ? undefined : homeRoster(ownerKind, ownerRef, isPrivate, roster, currentMembers);
+  const ownerIsMember = members?.some((ids) => ids.some((id) => samePerson(id, actorId)));
+  if (scheduled && ownerIsMember === false)
+    return { authzFailed: true, ownerLeft: true, ran: false, note: "the owner left this conversation" };
   let homeAccess: { ok: boolean; note?: string };
-  if (currentMembers !== undefined) {
+  if (runsAsScope || ownerIsMember) {
+    homeAccess = { ok: true };
+  } else if (ownerIsMember === false) {
+    homeAccess = { ok: false, note: MEMBERSHIP_SKIP_NOTE };
+  } else if (currentMembers !== undefined) {
     homeAccess = currentMembers.some((member) => samePerson(member.id, actorId))
       ? { ok: true }
       : { ok: false, note: MEMBERSHIP_SKIP_NOTE };
@@ -220,41 +272,31 @@ export async function runTrigger(deps: TriggerDeps, spec: TriggerSpec): Promise<
     ? (destinationIsHome && homeAccess.ok) || (await destinationVisible(deps, actorId, spec.destination))
     : true;
   const notVisibleNote = "destination is no longer visible to the cron owner — delivery skipped";
-  const requiredRecipient = consentRequiredRecipient({
-    owner: spec.owner,
-    standing: spec.recipientConsentRequired === true,
-    destination: spec.destination,
-  });
-  const consented = recipientConsentSatisfied(spec, requiredRecipient);
-  const consentNote =
-    spec.recipientConsent?.status === "declined"
-      ? "recipient turned this delivery off — skipped"
-      : "awaiting the recipient's consent — delivery skipped";
-  const liveDelivery = spec.surface === "monitor" && Boolean(spec.destination) && consented && deliverable;
+  const liveDelivery = spec.surface === "monitor" && Boolean(spec.destination) && deliverable;
 
   let status: TurnResult["status"] | undefined;
+  let errorCode: string | undefined;
   let note: string | undefined;
+  let userNote: string | undefined;
   let reply: string | undefined;
   let sessionId: string | undefined;
-  const ownerSkipNotice = async () => {
+  let heldForApproval = false;
+  let scriptVerdict: string | undefined;
+  const sendErrorNotice = async (reason: string): Promise<void> => {
+    if (!spec.errorNotice || !spec.destination || !deliverable) return;
     await deps.deliveries.enqueue({
-      destination: principalDestination(spec.owner, spec.owner),
-      text: `Scheduled delivery skipped: ${consentNote}`,
+      destination: spec.destination,
+      text: spec.errorNotice(reason),
       idempotencyKey: `${spec.fireKey}:err`,
       provenance: deliveryProvenance(spec, threadRef),
       ...(spec.shadow ? { shadow: true } : {}),
     });
   };
   const ran = await deps.idempotency.once(spec.fireKey, async () => {
+    await spec.onClaimed?.();
     if (spec.message !== undefined) {
       status = "ok";
       if (!spec.destination) return;
-      if (!consented) {
-        status = "refused";
-        note = consentNote;
-        await ownerSkipNotice();
-        return;
-      }
       if (!deliverable) {
         status = "refused";
         note = notVisibleNote;
@@ -280,36 +322,57 @@ export async function runTrigger(deps: TriggerDeps, spec: TriggerSpec): Promise<
       surface: spec.surface,
       actor: { externalId: actorId },
       conversation,
-      text: spec.input,
-      ...(spec.securityScreenData !== undefined ? { securityScreenData: spec.securityScreenData } : {}),
-      triggered: true,
-      ...(!isScopeFloor && !isScopeShared && spec.unattendedGrants ? { unattendedGrants: spec.unattendedGrants } : {}),
-      ...turnModelOptions({ triggered: true, ...(spec.thinkingLevel ? { thinkingLevel: spec.thinkingLevel } : {}) }),
+      text: typeof spec.input === "string" ? spec.input : spec.input(roster),
+      ...(spec.displayText ? { displayText: spec.displayText } : {}),
+      origin: {
+        kind: "automation",
+        fire: true,
+        ...(spec.securityScreenData !== undefined ? { screenData: spec.securityScreenData } : {}),
+        ...(spec.destination ? { destination: spec.destination } : {}),
+      },
+      ...(spec.cronScript ? { cronScript: spec.cronScript } : {}),
+      ...(spec.cronScriptTrial ? { cronScriptTrial: true } : {}),
+      ...(spec.personaId ? { personaId: spec.personaId } : {}),
+      ...(spec.botActor ? { botActor: true } : {}),
+      ...(spec.infrequentCron ? { infrequentCron: true } : {}),
+      ...(spec.modelAccount ? { modelAccount: spec.modelAccount } : {}),
+      ...(spec.runtime ? { model: spec.runtime.modelId } : {}),
+      ...turnModelOptions({
+        automated: true,
+        surface: spec.surface,
+        infrequentCron: spec.infrequentCron,
+        thinkingLevel: spec.runtime?.effortLevel ?? spec.thinkingLevel,
+        fastMode: spec.fastMode ?? spec.runtime?.fastMode,
+      }),
+      ...(spec.model ? { model: spec.model } : {}),
+      ...(spec.attachments?.length ? { attachments: spec.attachments } : {}),
       ...(spec.readOnly ? { readOnly: true } : {}),
+      ...(spec.approval ? { approval: spec.approval } : {}),
+      ...(spec.memoryNotebookOnly ? { memoryNotebookOnly: true } : {}),
       ...(typeof spec.turnWallClockMs === "number" ? { turnWallClockMs: spec.turnWallClockMs } : {}),
-      ...(spec.destination ? { triggerDestination: spec.destination } : {}),
       ...(liveDelivery ? { surfaceTools: true, addressed: true } : {}),
-      ...(isScopeShared ? { ownerKeychainUnion: true } : {}),
       idempotencyKey: spec.fireKey,
     });
+    if (res.status === "queued") {
+      if (!spec.redrivesHandOff) await sendErrorNotice(userFacingFailureClause(res));
+      throw new TransientTurnFailure(`turn ${res.runId ?? ""} was still waiting to finish when this process shut down`);
+    }
     status = res.status;
+    errorCode = res.errorCode;
     reply = res.reply;
     sessionId = res.sessionId;
+    heldForApproval = res.pendingApprovals?.some((approval) => !releasesQuarantinedContent(approval)) === true;
+    scriptVerdict = res.scriptVerdict;
     if (res.status === "silent") return;
     if (res.status === "pending_approval") {
-      note = "hit a require_approval command — failed closed (no human at fire/event time)";
+      const reasons = (res.pendingApprovals ?? []).map((approval) => approval.reason).join("; ");
+      note = `is waiting on an approval card sent to its owner${reasons ? `: ${reasons}` : ""}`;
       console.warn(`[trigger] ${spec.surface} ${spec.fireKey} ${note}`);
       return;
     }
     if (res.status === "ok" && (res.reply || res.attachments?.length)) {
       if (!spec.destination) return;
       if (liveDelivery) return;
-      if (!consented) {
-        status = "refused";
-        note = consentNote;
-        await ownerSkipNotice();
-        return;
-      }
       if (!deliverable) {
         status = "refused";
         note = notVisibleNote;
@@ -317,7 +380,7 @@ export async function runTrigger(deps: TriggerDeps, spec: TriggerSpec): Promise<
       }
       await reachEnqueue({
         deliveries: deps.deliveries,
-        destination: spec.destination,
+        destination: res.persona ? wornOn(spec.destination, res.persona) : spec.destination,
         text: res.reply ?? "",
         ...(res.attachments?.length ? { attachments: res.attachments } : {}),
         idempotencyKey: spec.fireKey,
@@ -327,27 +390,31 @@ export async function runTrigger(deps: TriggerDeps, spec: TriggerSpec): Promise<
       return;
     }
     if (res.status === "ok") note = "produced no reply";
-    else note = res.reason ? `${res.status}: ${res.reason}` : res.status;
+    else {
+      note = res.reason ? `${res.status}: ${res.reason}` : res.status;
+      userNote = userFacingFailureClause(res);
+    }
   });
 
+  if (!ran) {
+    const inFlight = !(await deps.idempotency.committed(spec.fireKey));
+    return { authzFailed: false, ran: false, ...(inFlight ? { inFlight: true as const } : {}) };
+  }
+
+  const loggedNote = scriptVerdict && note ? `${scriptVerdict}; ${note}` : (scriptVerdict ?? note);
   const outcome: TriggerOutcome = {
     authzFailed: false,
     ran,
     ...(status ? { status } : {}),
-    ...(note ? { note } : {}),
+    ...(errorCode ? { errorCode } : {}),
+    ...(loggedNote ? { note: loggedNote } : {}),
+    ...(userNote ? { userNote } : {}),
     ...(reply !== undefined ? { reply } : {}),
     ...(sessionId ? { sessionId } : {}),
+    ...(heldForApproval ? { heldForApproval: true as const } : {}),
   };
 
-  if (spec.errorNotice && spec.destination && consented && deliverable && isTriggerFailure(outcome)) {
-    await deps.deliveries.enqueue({
-      destination: spec.destination,
-      text: spec.errorNotice(note ?? status!),
-      idempotencyKey: `${spec.fireKey}:err`,
-      provenance: deliveryProvenance(spec, threadRef),
-      ...(spec.shadow ? { shadow: true } : {}),
-    });
-  }
+  if (isTriggerFailure(outcome)) await sendErrorNotice(userNote ?? note ?? status!);
 
   return outcome;
 }

@@ -1,15 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import https from "node:https";
+import { EventEmitter } from "node:events";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CONFIG_FILENAME, loadConfigAt } from "../src/config.ts";
 import { main } from "../src/cli.ts";
 import { renderTaskDefinition } from "../src/backends/aws.ts";
 import { computedSecrets } from "../src/secrets.ts";
-
-const PINNED_SANDBOX_IMAGE = `registry.fly.io/acme-sandboxes@sha256:${"b".repeat(64)}`;
 
 async function run(argv: string[], cwd?: string): Promise<{ out: string; exitCode: number | null }> {
   const lines: string[] = [];
@@ -50,9 +50,11 @@ test("help lists every deploy + develop command and the deploy-wide options", as
       "plan",
       "check",
       "config get",
+      "admin-login",
       "status",
       "logs",
       "down",
+      "layer sync",
       "sandbox build",
       "infra build-image",
       "infra delete-task-definitions",
@@ -68,6 +70,28 @@ test("help lists every deploy + develop command and the deploy-wide options", as
   }
 });
 
+test("layer sync exposes deployment-layer reconciliation", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-dispatch-layer-"));
+  writeFileSync(
+    join(dir, CONFIG_FILENAME),
+    JSON.stringify({
+      contract: 1,
+      orgId: "acme",
+      publicUrl: "http://localhost:8082",
+      target: "docker",
+      services: ["core"],
+      sandbox: { app: "acme-sandboxes" },
+    }),
+  );
+  try {
+    const result = await run(["layer", "sync", "--sandbox-dir", join(dir, "missing")], dir);
+    assert.equal(result.exitCode, null, result.out);
+    assert.match(result.out, /deployment layer: skipped/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("check --json reports failures under a stable contract clause id", async () => {
   const dir = mkdtempSync(join(tmpdir(), "qm-dispatch-"));
   writeFileSync(
@@ -75,7 +99,7 @@ test("check --json reports failures under a stable contract clause id", async ()
     JSON.stringify({
       contract: 2,
       orgId: "acme",
-      publicUrl: "http://localhost:8080",
+      publicUrl: "http://localhost:8082",
       target: "docker",
       services: ["core"],
     }),
@@ -111,10 +135,10 @@ test("check --json reserves exit 2 for an unsupported live invocation", async ()
     JSON.stringify({
       contract: 1,
       orgId: "acme",
-      publicUrl: "http://localhost:8080",
+      publicUrl: "http://localhost:8082",
       target: "docker",
       services: ["core"],
-      sandbox: { app: "acme-sandboxes", image: PINNED_SANDBOX_IMAGE },
+      sandbox: { app: "acme-sandboxes" },
     }),
   );
   try {
@@ -134,10 +158,10 @@ test("check flag typos are invocation errors and never print a success first", a
     JSON.stringify({
       contract: 1,
       orgId: "acme",
-      publicUrl: "http://localhost:8080",
+      publicUrl: "http://localhost:8082",
       target: "docker",
       services: ["core"],
-      sandbox: { app: "acme-sandboxes", image: PINNED_SANDBOX_IMAGE },
+      sandbox: { app: "acme-sandboxes" },
     }),
   );
   try {
@@ -163,10 +187,10 @@ test("non-JSON check --live fails when the target has no live drift implementati
     JSON.stringify({
       contract: 1,
       orgId: "acme",
-      publicUrl: "http://localhost:8080",
+      publicUrl: "http://localhost:8082",
       target: "docker",
       services: ["core"],
-      sandbox: { app: "acme-sandboxes", image: PINNED_SANDBOX_IMAGE },
+      sandbox: { app: "acme-sandboxes" },
     }),
   );
   try {
@@ -195,12 +219,12 @@ else console.log("{}");
   const config = {
     contract: 1,
     orgId: "acme",
-    publicUrl: "http://localhost:8080",
+    publicUrl: "https://agent.acme.example",
     target: "aws",
     services: ["core"],
     env: { core: { AWS_DEPLOY_IMAGE: "acme-microvm-app", AWS_DEPLOY_IMAGE_VERSION: "1" } },
     imageOverrides: { core: `ghcr.io/acme/core@sha256:${"a".repeat(64)}` },
-    sandbox: { backend: "sprites", app: "acme-sandboxes", image: PINNED_SANDBOX_IMAGE },
+    sandbox: { backend: "sprites", app: "acme-sandboxes" },
     aws: {
       accountId: "123456789012",
       region: "us-west-2",
@@ -230,7 +254,7 @@ else console.log("{}");
   }
 });
 
-test("successful check --json --live reports the live-drift clause", async () => {
+test("successful check --json --live reports the live-drift clause", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "qm-dispatch-"));
   const aws = join(dir, "aws-fake");
   const digest = `sha256:${"a".repeat(64)}`;
@@ -242,7 +266,7 @@ test("successful check --json --live reports the live-drift clause", async () =>
     services: ["core"],
     env: { core: { AWS_DEPLOY_IMAGE: "acme-microvm-app", AWS_DEPLOY_IMAGE_VERSION: "1" } },
     imageOverrides: { core: `ghcr.io/acme/core@${digest}` },
-    sandbox: { backend: "sprites", app: "acme-sandboxes", image: PINNED_SANDBOX_IMAGE },
+    sandbox: { backend: "sprites", app: "acme-sandboxes" },
     aws: {
       accountId: "123456789012",
       region: "us-west-2",
@@ -262,7 +286,7 @@ test("successful check --json --live reports the live-drift clause", async () =>
   const task = renderTaskDefinition(config, "core", image, arns);
   const layerBody = JSON.stringify({ contract: 1, tools: [], skills: [] });
   const layerHash = createHash("sha256").update(layerBody).digest("hex");
-  const targetGroupName = `c-core-${createHash("sha1").update("c:core").digest("hex").slice(0, 6)}`;
+  const targetGroupName = `c-core-${createHash("sha1").update("c:core-public").digest("hex").slice(0, 6)}`;
   const manifest = {
     id: "manifest",
     createdAt: "2026-01-01T00:00:00.000Z",
@@ -279,19 +303,22 @@ const args = argv.join(" ");
 if (args.includes("sts get-caller-identity")) console.log("123456789012");
 else if (args.includes("lambda-microvms get-microvm-image")) console.log(JSON.stringify({ imageArn: "arn:aws:lambda:us-west-2:123456789012:microvm-image:acme-microvm-app" }));
 else if (args.includes("lambda-microvms list-microvm-image-versions")) console.log(JSON.stringify({ items: [{ imageVersion: "1", state: "SUCCESSFUL", status: "ACTIVE" }] }));
+else if (args.includes("describe-secret")) console.log(JSON.stringify({ ARN: "arn", VersionIdsToStages: { current: ["AWSCURRENT"] } }));
 else if (args.includes("get-secret-value") && args.includes("--query SecretString")) console.log("signing-secret".repeat(3));
 else if (args.includes("get-secret-value")) console.log(JSON.stringify({ ARN: "arn", SecretString: "secret-value".repeat(3) }));
 else if (args.includes("describe-services")) console.log(JSON.stringify({ services: [{ serviceName: "s", status: "ACTIVE", desiredCount: 1, runningCount: 1, taskDefinition: "task", networkConfiguration: { awsvpcConfiguration: { subnets: ["subnet"], securityGroups: ["sg"], assignPublicIp: "DISABLED" } }, deployments: [{ status: "PRIMARY", rolloutState: "COMPLETED", taskDefinition: "task" }], loadBalancers: [{ targetGroupArn: "tg" }] }] }));
 else if (args.includes("describe-task-definition")) console.log(${JSON.stringify(JSON.stringify({ taskDefinition: task }))});
+else if (args.includes("list-tasks")) console.log(JSON.stringify({ taskArns: ["live-core"] }));
+else if (args.includes("describe-tasks") && args.includes("live-core")) console.log(JSON.stringify({ tasks: [{ taskDefinitionArn: "task", lastStatus: "RUNNING", containers: [{ name: "core", networkInterfaces: [{ privateIpv4Address: "10.0.1.8" }] }] }] }));
 else if (args.includes("run-task")) console.log(JSON.stringify({ tasks: [{ taskArn: "canary" }] }));
-else if (args.includes("describe-tasks")) console.log(JSON.stringify({ tasks: [{ containers: [{ name: "core", exitCode: 0 }] }] }));
+else if (args.includes("describe-tasks")) console.log(JSON.stringify({ tasks: [{ lastStatus: "STOPPED", containers: [{ name: "core", exitCode: 0 }] }] }));
 else if (args.includes("dynamodb get-item") && args.includes("deployment/current")) console.log(JSON.stringify({ Item: { manifestId: { S: "manifest" } } }));
 else if (args.includes("dynamodb get-item") && args.includes("deployment/manifest/manifest")) console.log(JSON.stringify({ Item: { manifest: { S: ${JSON.stringify(JSON.stringify(manifest))} } } }));
 else if (args.includes("s3api get-object")) fs.writeFileSync(argv[argv.indexOf("--key") + 2], ${JSON.stringify(layerBody)});
 else if (args.includes("elbv2 describe-load-balancers")) console.log(JSON.stringify({ LoadBalancers: [{ LoadBalancerArn: "lb", DNSName: "acme.example.com", State: { Code: "active" } }] }));
-else if (args.includes("elbv2 describe-listeners")) console.log(JSON.stringify({ Listeners: [{ ListenerArn: "listener", Protocol: "HTTPS", Port: 443, Certificates: [{ CertificateArn: "certificate" }], DefaultActions: [{ Type: "fixed-response", FixedResponseConfig: { StatusCode: "404" } }] }] }));
+else if (args.includes("elbv2 describe-listeners")) console.log(JSON.stringify({ Listeners: [{ ListenerArn: "listener", Protocol: "HTTPS", Port: 443, Certificates: [{ CertificateArn: "certificate" }], DefaultActions: [{ Type: "forward", TargetGroupArn: "tg" }] }] }));
 else if (args.includes("elbv2 describe-target-groups")) console.log(JSON.stringify({ TargetGroups: [{ TargetGroupArn: "tg", TargetGroupName: ${JSON.stringify(targetGroupName)} }] }));
-else if (args.includes("elbv2 describe-rules")) console.log(JSON.stringify({ Rules: [{ IsDefault: false, Actions: [{ Type: "forward", TargetGroupArn: "tg" }], Conditions: [{ Field: "path-pattern", PathPatternConfig: { Values: ["/v1/*"] } }] }] }));
+else if (args.includes("elbv2 describe-rules")) console.log(JSON.stringify({ Rules: [{ IsDefault: true, Actions: [{ Type: "forward", TargetGroupArn: "tg" }] }] }));
 else if (args.includes("elbv2 describe-target-health")) console.log(JSON.stringify({ TargetHealthDescriptions: [{ TargetHealth: { State: "healthy" } }] }));
 else console.log("{}");
 `,
@@ -302,22 +329,37 @@ else console.log("{}");
   const previousFetch = globalThis.fetch;
   process.env.AWS_BIN = aws;
   delete process.env.GITHUB_SHA;
-  globalThis.fetch = async () =>
-    new Response(
-      JSON.stringify({
-        bundle: JSON.parse(layerBody),
-        contentHash: layerHash,
-        status: "applied",
-        runtimeContentHash: layerHash,
-      }),
-      { status: 200 },
-    );
+  const layerResponse = JSON.stringify({
+    bundle: JSON.parse(layerBody),
+    contentHash: layerHash,
+    status: "applied",
+    runtimeContentHash: layerHash,
+  });
+  globalThis.fetch = async () => new Response(layerResponse, { status: 200 });
+  let layerRequests = 0;
+  t.mock.method(https, "request", (url: URL, options: https.RequestOptions, callback: (response: unknown) => void) => {
+    assert.equal(url.pathname, "/v1/deployment-layer");
+    assert.equal(options.hostname, "acme.example.com");
+    assert.equal(options.servername, "acme.example.com");
+    assert.equal(options.method, "GET");
+    const request = new EventEmitter() as EventEmitter & { end(): void };
+    request.end = () =>
+      queueMicrotask(() => {
+        layerRequests++;
+        const response = Object.assign(new EventEmitter(), { statusCode: 200 });
+        callback(response);
+        response.emit("data", Buffer.from(layerResponse));
+        response.emit("end");
+      });
+    return request;
+  });
   try {
     const checked = await run(["check", "--json", "--live"], dir);
     assert.equal(checked.exitCode, null, checked.out);
     const result = JSON.parse(checked.out) as { valid: boolean; clauses: Record<string, { status: string }> };
     assert.equal(result.valid, true);
     assert.equal(result.clauses["aws.live-drift"]?.status, "pass");
+    assert.equal(layerRequests, 1);
   } finally {
     if (previousAwsBin === undefined) delete process.env.AWS_BIN;
     else process.env.AWS_BIN = previousAwsBin;
@@ -348,10 +390,10 @@ test("--tail must be a non-negative integer", async () => {
     JSON.stringify({
       contract: 1,
       orgId: "acme",
-      publicUrl: "http://localhost:8080",
+      publicUrl: "http://localhost:8082",
       target: "docker",
       services: ["core"],
-      sandbox: { app: "acme-sandboxes", image: PINNED_SANDBOX_IMAGE },
+      sandbox: { app: "acme-sandboxes" },
     }),
   );
   try {
@@ -370,10 +412,10 @@ test("--env-file that does not exist is an error", async () => {
     JSON.stringify({
       contract: 1,
       orgId: "acme",
-      publicUrl: "http://localhost:8080",
+      publicUrl: "http://localhost:8082",
       target: "docker",
       services: ["core"],
-      sandbox: { app: "acme-sandboxes", image: PINNED_SANDBOX_IMAGE },
+      sandbox: { app: "acme-sandboxes" },
     }),
   );
   const xdg = mkdtempSync(join(tmpdir(), "qm-xdg-"));
@@ -398,7 +440,7 @@ test("docker --only is rejected explicitly instead of silently restarting the fu
     JSON.stringify({
       contract: 1,
       orgId: "acme",
-      publicUrl: "http://localhost:8080",
+      publicUrl: "http://localhost:8082",
       target: "docker",
       services: ["core"],
     }),
@@ -412,81 +454,10 @@ test("docker --only is rejected explicitly instead of silently restarting the fu
   }
 });
 
-test("sandbox publish directs MicroVM AWS deployments (no sandbox.app) to the image-build path", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "qm-dispatch-"));
-  const configPath = join(dir, CONFIG_FILENAME);
-  const raw = JSON.stringify({
-    contract: 1,
-    orgId: "acme",
-    publicUrl: "https://acme.example.com",
-    target: "aws",
-    services: ["core"],
-    env: { core: { AWS_DEPLOY_IMAGE: "acme-microvm-app" } },
-    aws: {
-      accountId: "123456789012",
-      region: "us-west-2",
-      cluster: "c",
-      deployRoleArn: "arn:aws:iam::123456789012:role/d",
-      secretsPrefix: "p/",
-      imageLabel: "release",
-      networking: { cloudMapNamespace: "n" },
-      services: { core: { ecrRepository: "repo", ecsService: "s", cpu: 256, memory: 512 } },
-    },
-  });
-  writeFileSync(configPath, raw);
-  mkdirSync(join(dir, "sandbox"));
-  writeFileSync(join(dir, "sandbox", "Dockerfile"), "FROM scratch\n");
-  try {
-    const result = await run(["sandbox", "publish", "--dry-run"], dir);
-    assert.equal(result.exitCode, 1, result.out);
-    assert.match(result.out, /Lambda MicroVM sandboxes/);
-    assert.match(result.out, /infra build-image/);
-    assert.equal(readFileSync(configPath, "utf8"), raw);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("sandbox publish on an AWS deployment with sandbox.app dry-runs the operator layer image", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "qm-dispatch-"));
-  const configPath = join(dir, CONFIG_FILENAME);
-  const raw = JSON.stringify({
-    contract: 1,
-    orgId: "acme",
-    publicUrl: "https://acme.example.com",
-    target: "aws",
-    services: ["core"],
-    env: { core: { AWS_DEPLOY_IMAGE: "acme-microvm-app" } },
-    sandbox: { backend: "sprites", app: "acme-sandboxes", image: PINNED_SANDBOX_IMAGE },
-    aws: {
-      accountId: "123456789012",
-      region: "us-west-2",
-      cluster: "c",
-      deployRoleArn: "arn:aws:iam::123456789012:role/d",
-      secretsPrefix: "p/",
-      imageLabel: "release",
-      networking: { cloudMapNamespace: "n" },
-      services: { core: { ecrRepository: "repo", ecsService: "s", cpu: 256, memory: 512 } },
-    },
-  });
-  writeFileSync(configPath, raw);
-  mkdirSync(join(dir, "sandbox"));
-  writeFileSync(join(dir, "sandbox", "Dockerfile"), "FROM scratch\n");
-  try {
-    const result = await run(["sandbox", "publish", "--dry-run"], dir);
-    assert.equal(result.exitCode, null, result.out);
-    assert.match(result.out, /sandbox publish → registry\.fly\.io\/acme-sandboxes:latest/);
-    assert.match(result.out, /DRY RUN — nothing built, pushed, or recorded/);
-    assert.equal(readFileSync(configPath, "utf8"), raw);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 test("destructive commands reject unknown flags before resolving a deployment", async () => {
   for (const argv of [
     ["up", "--dryrun"],
-    ["sandbox", "publish", "--dryrun"],
+    ["sandbox", "build", "--dryrun"],
     ["down", "--confg", "/tmp/other"],
     ["rollback", "--too", "v1"],
     ["secrets", "push", "--form", "operator.env"],
@@ -511,7 +482,7 @@ test("infra delete-task-definitions requires explicit destructive confirmation",
       services: ["core"],
       plugins: [],
       skills: [],
-      env: { core: { HARNESS: "mock", AWS_DEPLOY_IMAGE: "acme-sandbox" } },
+      env: { core: { AWS_DEPLOY_IMAGE: "acme-sandbox" } },
       imageOverrides: {},
       aws: {
         accountId: "123456789012",
@@ -538,7 +509,8 @@ test("destructive commands reject extra positionals and boolean flags never cons
   for (const argv of [
     ["up", "unexpected"],
     ["up", "--dry-run", "unexpected"],
-    ["sandbox", "publish", "unexpected"],
+    ["up", "--upgrade-minio", "unexpected"],
+    ["sandbox", "build", "unexpected"],
     ["down", "--purge", "unexpected"],
     ["rollback", "unexpected"],
     ["secrets", "push", "unexpected"],
@@ -549,9 +521,12 @@ test("destructive commands reject extra positionals and boolean flags never cons
     assert.match(result.out, /unexpected argument/);
     assert.doesNotMatch(result.out, /no qm\.config/);
   }
-  const valuedBoolean = await run(["sandbox", "publish", "--dry-run=false"]);
+  const valuedBoolean = await run(["sandbox", "build", "--dry-run=false"]);
   assert.equal(valuedBoolean.exitCode, 2, valuedBoolean.out);
   assert.match(valuedBoolean.out, /--dry-run does not take a value/);
+  const valuedUpgrade = await run(["up", "--upgrade-minio=true"]);
+  assert.equal(valuedUpgrade.exitCode, 2, valuedUpgrade.out);
+  assert.match(valuedUpgrade.out, /--upgrade-minio does not take a value/);
 });
 
 test("unknown dev subcommands validate flags and extra arguments before reporting usage", async () => {
@@ -573,10 +548,10 @@ test("conformance honors the deploy-wide --config and --sandbox-dir flags", asyn
     JSON.stringify({
       contract: 1,
       orgId: "flagged",
-      publicUrl: "http://localhost:8080",
+      publicUrl: "http://localhost:8082",
       target: "docker",
       services: ["core"],
-      sandbox: { app: "acme-sandboxes", image: PINNED_SANDBOX_IMAGE },
+      sandbox: { app: "acme-sandboxes" },
     }),
   );
   mkdirSync(join(sandboxDir, "skills", "greet"), { recursive: true });
@@ -616,10 +591,10 @@ test("config get prints raw scalars and JSON objects, honors --target, and fails
     JSON.stringify({
       contract: 1,
       orgId: "acme",
-      publicUrl: "http://localhost:8080",
+      publicUrl: "http://localhost:8082",
       target: "docker",
       services: ["core"],
-      sandbox: { app: "acme-sandboxes", image: PINNED_SANDBOX_IMAGE },
+      sandbox: { app: "acme-sandboxes" },
     }),
   );
   try {
@@ -631,11 +606,7 @@ test("config get prints raw scalars and JSON objects, honors --target, and fails
     assert.equal(nested.out, "acme-sandboxes");
 
     const object = await run(["config", "get", "sandbox"], dir);
-    assert.deepEqual(
-      JSON.parse(object.out),
-      { app: "acme-sandboxes", image: PINNED_SANDBOX_IMAGE },
-      "objects print as JSON",
-    );
+    assert.deepEqual(JSON.parse(object.out), { app: "acme-sandboxes" }, "objects print as JSON");
 
     const overridden = await run(["config", "get", "target", "--target", "fly"], dir);
     assert.equal(overridden.out, "fly", "--target overrides the config's durable value, same as every deploy command");
@@ -659,10 +630,10 @@ test("--target revalidates the effective provider config", async () => {
     JSON.stringify({
       contract: 1,
       orgId: "acme",
-      publicUrl: "http://localhost:8080",
+      publicUrl: "http://localhost:8082",
       target: "docker",
       services: ["core"],
-      sandbox: { backend: "sprites", app: "acme-sandboxes", image: PINNED_SANDBOX_IMAGE },
+      sandbox: { backend: "sprites", app: "acme-sandboxes" },
     }),
   );
   try {
@@ -678,10 +649,10 @@ test("check --json routes failures on structured clause data, not message sniffi
   const base = {
     contract: 1,
     orgId: "acme",
-    publicUrl: "http://localhost:8080",
+    publicUrl: "http://localhost:8082",
     target: "docker",
     services: ["core"],
-    sandbox: { app: "acme-sandboxes", image: PINNED_SANDBOX_IMAGE },
+    sandbox: { app: "acme-sandboxes" },
   };
   const sandboxDir = mkdtempSync(join(tmpdir(), "qm-dispatch-"));
   writeFileSync(join(sandboxDir, CONFIG_FILENAME), JSON.stringify(base));
@@ -693,7 +664,7 @@ test("check --json routes failures on structured clause data, not message sniffi
     JSON.stringify({
       ...base,
       target: "aws",
-      sandbox: { backend: "sprites", app: "acme-sandboxes", image: PINNED_SANDBOX_IMAGE },
+      sandbox: { backend: "sprites", app: "acme-sandboxes" },
       aws: {
         accountId: "123456789012",
         region: "us-west-2",
@@ -734,10 +705,10 @@ test("check --json groups a multi-clause failure under each error's own clause, 
     JSON.stringify({
       contract: 1,
       orgId: "acme",
-      publicUrl: "http://localhost:8080",
+      publicUrl: "http://localhost:8082",
       target: "docker",
       services: ["core"],
-      sandbox: { app: "acme-sandboxes", image: PINNED_SANDBOX_IMAGE },
+      sandbox: { app: "acme-sandboxes" },
       env: { core: { MY_API_KEY: "x" } },
     }),
   );

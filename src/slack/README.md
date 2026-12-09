@@ -21,6 +21,61 @@ Slack  ⇄ (WebSocket)  slack surface (in core)  ── direct calls ──▶  
 
 (Socket Mode is already enabled by the manifest. No request URLs to configure.)
 
+### Slack Agents (top-bar pin)
+
+The manifest enables Slack's [Agents & AI Apps](https://docs.slack.dev/ai/developing-agents)
+feature (`agent_view`) so users can pin the app to the Slack top bar and open it anywhere.
+Conversations in the resulting split pane are ordinary DM thread messages and flow through
+the normal DM machinery unchanged. Thread titles, context passing and suggested prompts
+are not implemented.
+
+Two caveats:
+
+- **Paid plan required.** Slack only serves the AI-apps experience on paid plans (the
+  Developer Program sandbox also works).
+- **Existing installs must update the manifest and reinstall** to pick up the
+  `assistant:write` scope and the `assistant_thread_started` and
+  `assistant_thread_context_changed` events (Slack requires both to enable the feature;
+  the plugin acknowledges them as no-ops). Installs that don't update keep working
+  exactly as before.
+
+### Activity cards
+
+Slack threads show a live activity card while QM works. The Slack app must support
+[`task_card`](https://docs.slack.dev/reference/block-kit/blocks/task-card-block) blocks and
+have `chat:write`.
+
+One flat task card shows what QM is doing and is updated in place. It appears once QM has
+been working for fifteen seconds without posting anything. When QM has already posted in the
+thread during the turn, the card is added to the bottom of its latest message and removed
+again when QM posts something new or the work ends; otherwise it is posted on its own under
+the conversation's persona and deleted at the same points.
+The card's title is **Still working:**
+followed by the current step's tool `purpose`; while subagents do the work, a subagent's latest
+step is used instead. Background jobs and watches show their own purpose. The card's details
+line is an "Open in QM" link to the exact web conversation with normal authorization,
+followed by the elapsed time after the first minute ("Open in QM · 2m"); without a
+configured web URL, it is the state in plain text (for example "Working on it · 2m").
+Quiet ambient turns, unthreaded DMs and work that ends within fifteen seconds of QM's last
+message do not create cards. Cards are visible to everyone in their thread; cards standing alone, and
+edits that only add, change or remove a card, are excluded from conversation history.
+
+Waiting cards survive turns and restarts. Only this conversation's registered background
+jobs and enabled, unexpired process monitors count, not recurring crons or agent prose.
+Unwatched exits become visible when checked, reconciled during sandbox setup, or expired.
+Commands and monitor instructions are never rendered.
+
+A five-second sweep refreshes activity and retries transient failures; a sweep that would
+render the same card writes nothing. Durable receipts and per-thread leases preserve card
+identity across workers; expired run leases are shown as waiting, not working. Slack has no
+conditional writes: late updates are repaired, and an ambiguous initial post can duplicate
+if Slack does not deduplicate `client_msg_id`. An outage can leave a stale card until
+recovery. Status calls have a separate five-second timeout and never delay reply delivery.
+
+Once no activity remains and the thread has no reply waiting in the delivery outbox, the
+card is deleted and no longer tracked. Later work creates a fresh card. Native session status
+and Stop events are not used.
+
 > **Running locally alongside another developer? Each dev needs their OWN app.**
 > See [Local dev with multiple developers](#local-dev-with-multiple-developers)
 > below — set the manifest `name`/`display_name` to `agent-<yourname>` before
@@ -33,7 +88,7 @@ One process — core boots the Slack surface itself when the tokens are in its e
 ```bash
 cd ~/Programming/qm
 nvm use
-HARNESS=pi ORG_ID=acme ANTHROPIC_API_KEY=… \
+ORG_ID=acme ANTHROPIC_API_KEY=… \
 SLACK_BOT_TOKEN=xoxb-… SLACK_APP_TOKEN=xapp-… \
 npm start
 ```
@@ -125,21 +180,18 @@ the tokens, core simply runs without Slack.
   one message is **collapsed** to a single turn while one is in flight (`reactionsInFlight` guard), so an
   emoji-pile can't wake the agent once per emoji. _(Bounded by design: a reaction on someone else's non-root reply
   inside a followed thread isn't surfaced — the message thread-follow path owns that conversation.)_
-- **Dangerous commands ask for approval in Slack.** When a tool call hits a
-  `require_approval` command-policy rule, the bot posts buttons for **Allow once**,
-  **Allow session**, **Allow always**, and **Deny**. Session/always approvals are exact-command
-  grants; deny rules still cannot be bypassed. This works whether the turn _paused_ awaiting
+- **Commands matching a configured approval rule ask for approval in Slack.** No command-policy
+  rules ship by default. When a tool call hits an administrator-configured `require_approval`
+  rule, the bot posts buttons for **Allow once**, **Allow session**, **Allow always**, and
+  **Deny**. Each grant covers the matched rule, not only the exact command text; deny rules
+  still cannot be bypassed. This works whether the turn _paused_ awaiting
   approval (`pending_approval`) or _finished with a reply but skipped_ the gated command
-  (collect-mode `ok` + `pendingApprovals`, what the real Pi harness does) — in the latter case
+  (collect-mode `ok` + `pendingApprovals`, what the real agent does) — in the latter case
   the buttons are posted alongside the reply. Clicking re-runs the turn with the command approved.
-- **Channel agents can ask personal agents.** If a channel task needs a member's personal setup
-  (their env, browser login, resident CLI, connected app, or private files), the channel agent can
-  ask that person's personal agent instead of pretending the shared context has the resource. The
-  request appears in the original thread as `#channel agent → Name's personal agent`, and the target
-  person gets a DM with **Run with my setup** / **Decline** buttons. If they approve, the plugin runs
-  a normal DM-scoped turn as that user and posts the result back to the thread as
-  `Name's personal agent → #channel agent`. The target must already be an internal participant in
-  the channel conversation. In `HARNESS=mock`, use `!askagent <@USERID> task` to test the full flow.
+- **Hand-offs are plain DMs.** When channel work needs another member's own logins, files or
+  memory, the agent follows the `hand-off` skill: in Open conversations it uses the requester's own
+  access; otherwise it sends that person a DM through `POST /v1/reach` with the full request, and
+  says so only after reach confirms who it matched.
 - In an **externally-shared (Slack Connect) channel**, or any channel/mpim whose audience
   includes a **guest or external member**, it stays silent in-channel and replies privately
   (ephemeral) — and uploads no file there — internal-only (spec §9). Group DMs (mpim) aren't
@@ -207,15 +259,14 @@ your per-dev name + tokens live only in your local app and your gitignored `.env
 | Slack                                                                                                            | Core                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | ---------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `app_mention` / `message.im`                                                                                     | `POST /v1/turns`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| `message.channels` / `message.groups` in a thread where the bot has a stake (it posted or was really @mentioned) | `POST /v1/turns` with `unprompted: true` (+ serialized conversation context) → core runs turn detection; `status: "silent"` ⇒ post nothing; `status: "react"` ⇒ add reactions and post nothing                                                                                                                                                                                                                                                                                                                                                                         |
-| `reaction_added` / `reaction_removed` on a message the bot has a stake in (DM / own message / followed root)     | `reactions.get` to read the message + its emoji → `POST /v1/turns` with `unprompted: true` → core runs turn detection; `status: "silent"` ⇒ post nothing; `status: "react"` ⇒ add reactions and post nothing                                                                                                                                                                                                                                                                                                                                                           |
+| `message.channels` / `message.groups` in a thread where the bot has a stake (it posted or was really @mentioned) | `POST /v1/turns` with `origin: {kind: "ambient"}` (+ serialized conversation context) → core runs turn detection; `status: "silent"` ⇒ post nothing; `status: "react"` ⇒ add reactions and post nothing                                                                                                                                                                                                                                                                                                                                                                |
+| `reaction_added` / `reaction_removed` on a message the bot has a stake in (DM / own message / followed root)     | `reactions.get` to read the message + its emoji → `POST /v1/turns` with `origin: {kind: "ambient"}` → core runs turn detection; `status: "silent"` ⇒ post nothing; `status: "react"` ⇒ add reactions and post nothing                                                                                                                                                                                                                                                                                                                                                  |
 | user id + `users.info` (guest/restricted/other-team → guest)                                                     | `actor` + `isExternalGuest`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `conversations.info.is_ext_shared`                                                                               | audience contains a non-internal member → core refuses                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | DM channel                                                                                                       | `threadRef` = `dm:<channel>` (one continuous session per DM — channel-scoped; the assistant `thread_ts` only routes the reply + native typing status, never session identity)                                                                                                                                                                                                                                                                                                                                                                                          |
 | channel `thread_ts` (root)                                                                                       | `threadRef` = `ch:<channel>:<root>` (one session per thread)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `TurnResult.reply`                                                                                               | posted in-thread; unprompted `refused` (`security_quarantine` included) → silent, addressed `refused` → requester-only (ephemeral in channels) except addressed `security_quarantine` → fixed in-thread acknowledgement; `pending_approval` (or `ok` + `pendingApprovals`, collect-mode) → Block Kit approval buttons                                                                                                                                                                                                                                                  |
 | Block Kit approval button (`block_actions`)                                                                      | `POST /v1/turns` with `approval` (`once` / `session` / `always` / deny)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| `[[ask-agent: <@U…> \| task]]` in a channel reply                                                                | Slack strips the directive, DMs that user for consent, then runs `POST /v1/turns` as a DM-scoped personal-agent turn and posts the result back to the original thread                                                                                                                                                                                                                                                                                                                                                                                                  |
 | Pending `/v1/surface-context` request (hanging long-poll, source-authed)                                         | The agent's mid-turn context pull: core resolved the target (current conversation via the capability's opaque destination, or a directory-resolved public channel) and parked the request; the plugin enforces visibility (public, bot-member, not externally shared — or the current conversation itself, even private), fetches history with `before` paging + `match` filtering, and POSTs the messages back (`buildContextWindow`). The default injected window is small (`MAX_RECENT_MESSAGES`, env `SLACK_RECENT_MESSAGES`); context beyond it is pull, not push |
 
 ## Notes / next
@@ -224,6 +275,26 @@ your per-dev name + tokens live only in your local app and your gitignored `.env
   with a real failure, the core supplies the admin transcript deep link (`TurnResult.adminUrl`,
   built from the session org's portal) and the plugin appends it as `Full error:`. Absent when
   there's nothing to link (boundary refusals, no portal configured).
+- `CHAT_WEB_LINKS=false` keeps links to QM's web app out of Slack messages: the `Full error:`
+  link above, the DM topic and channel header "More settings", the channel welcome link, reply
+  footers and the status card's "Open in QM". Each message keeps its text. Links stay where the
+  next step only happens on the web, such as approving a command too long for Slack, and links
+  the agent writes itself, such as published apps, are unaffected. Links are on by default.
 - Channel audience is enumerated per-member: `computeChannelAudience` (lib.ts) resolves
   the full member list (with a Slack-Connect / guest external marker, and an actor-only
   fallback when membership is unreadable) so the core's audience-floor is fine-grained.
+
+## History page size
+
+`SLACK_HISTORY_LIMIT` optionally sets the live history/replies page size and default
+`read_thread` result count for workspace-owned apps (integer 1–200). Without it,
+owned apps request 200-message pages and return up to 100 messages by default.
+Shared-app installations use 15 for both defaults regardless of this setting.
+An explicit tool count overrides the result count, but not the live page size.
+Stored mirror reads keep their existing window.
+
+## Mirror context
+
+Conversation context and default Slack tool reads come from stored Slack events. The first read of a conversation in each core process also pulls one page of Slack history, stores it, and merges it with stored events, so a fresh install or an empty mirror still has context; later reads use stored events only. Stored context may omit earlier messages, missed events, reactions, and attachment details.
+
+Slack mirror records preserve provider subtypes so stored context uses the same system-message filtering as live context. A missing stored subtype means legacy or unobserved metadata; an empty subtype means a verified ordinary message. Partial event updates preserve omitted subtype and thread metadata. History fallback shares event content normalization and prefers fresh Slack duplicates.
